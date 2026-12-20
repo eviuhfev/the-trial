@@ -3932,7 +3932,9 @@ dialog input:focus { border-color: #4a4f8a; }
   // still investigating (model-swap churn between qwen3/vision/gemma3, warm-up, Mac sleep are the live leads).
   // Rough count, checked against the Qwen3 tokenizer and on the high side for English: a token per digit and per
   // Chinese/Japanese/Korean character, 1.5 per other non-English character (accents, emoji), 3.2 other characters a token.
-  const LOCAL_CTX = 8192, REPLY_TOKENS = 600, PAST_TOKENS = 700, PAST_TURNS = 6, TOOL_RESULT_MAX = 2000;
+  // With the screen tool (computer use) on, 512 more: its description takes about 270 tokens of every task, and this
+  // gives that back, so web pages and earlier turns get the same room as before it was added.
+  const LOCAL_CTX = computerUse ? 8704 : 8192, REPLY_TOKENS = 600, PAST_TOKENS = 700, PAST_TURNS = 6, TOOL_RESULT_MAX = 2000;
   const estTokens = (t) => {
     let k = 0, r = 0;
     for (const ch of String(t ?? "")) {

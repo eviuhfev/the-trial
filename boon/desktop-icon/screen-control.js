@@ -24,6 +24,7 @@ const { app, desktopCapturer, screen, systemPreferences, dialog, shell } = requi
 const http = require("http");
 const path = require("path");
 const fs = require("fs");
+const os = require("os");
 const { execFile } = require("child_process");
 
 const PORT = 6996;
@@ -34,7 +35,9 @@ const CONSENT_FILE = () => path.join(app.getPath("userData"), "computer-use-ok")
 // 1092x700 came back answered in 1120x728's pixels) and about 1.1M pixels at most. On a 1280x832 screen that's
 // 1288x840, which also found the most targets in that test (7 of 9, against 3 of 9 at 1092x700).
 const MAX_PIXELS = 1100000, GRID = 56;
-const IDLE_MS = 30000;   // busy ends this long after the page's last request or check-in, if it never says "done"
+// Busy ends this long after the page's last request or check-in, if it never says "done". Generous, because Chrome
+// can slow a hidden tab's timers right down (the page checks in from a Worker, which it slows far less).
+const IDLE_MS = 120000;
 
 // Apps BOON never clicks, types or presses keys in, by name and by bundle id (names change with the Mac's language;
 // a bundle id ending in "." covers every app under it). A wrong move in these can run commands, change security
@@ -43,14 +46,17 @@ const BLOCK = {
   names: ["Terminal", "iTerm2", "iTerm", "Warp", "kitty", "Alacritty", "WezTerm", "Hyper", "Ghostty", "Code", "Visual Studio Code", "Cursor",
     "Xcode", "System Settings", "System Preferences", "Keychain Access", "Passwords", "1Password", "Bitwarden", "LastPass", "Dashlane",
     "Disk Utility", "Activity Monitor", "Script Editor", "Automator", "Shortcuts", "Installer", "Migration Assistant", "Boot Camp Assistant",
-    "App Store", "Claude", "ChatGPT", "SecurityAgent", "coreautha", "UserNotificationCenter", "universalAccessAuthWarn", "loginwindow", "ScreenSaverEngine"],
+    "App Store", "Claude", "ChatGPT", "SecurityAgent", "coreautha", "UserNotificationCenter", "universalAccessAuthWarn", "loginwindow", "ScreenSaverEngine",
+    // Spotlight and launchers run whatever their top result is (an app, a script, a shortcut) on Return; BOON opens apps itself.
+    "Spotlight", "Raycast", "Alfred", "IDLE", "Python Launcher"],
   bundles: ["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.", "net.kovidgoyal.kitty", "org.alacritty", "io.alacritty", "com.github.wez.wezterm",
     "co.zeit.hyper", "com.mitchellh.ghostty", "com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.todesktop.", "com.apple.dt.Xcode",
     "com.apple.systempreferences", "com.apple.Settings", "com.apple.keychainaccess", "com.apple.Passwords", "com.1password.", "com.agilebits.",
     "com.bitwarden.", "com.lastpass.", "com.dashlane.", "com.apple.DiskUtility", "com.apple.ActivityMonitor", "com.apple.ScriptEditor2",
     "com.apple.Automator", "com.apple.shortcuts", "com.apple.installer", "com.apple.MigrateAssistant", "com.apple.AppStore",
     "com.anthropic.", "com.openai.", "com.apple.SecurityAgent", "com.apple.LocalAuthentication.", "com.apple.UserNotificationCenter",
-    "com.apple.universalAccessAuthWarn", "com.apple.loginwindow", "com.apple.ScreenSaver.Engine"],
+    "com.apple.universalAccessAuthWarn", "com.apple.loginwindow", "com.apple.ScreenSaver.Engine",
+    "com.apple.Spotlight", "com.raycast.", "com.runningwithcrayons.Alfred", "org.python."],
 };
 // Return sends the message in these.
 const BLOCK_RETURN = {
@@ -78,22 +84,26 @@ const FLAG = { cmd: 0x100000, shift: 0x20000, ctrl: 0x40000, option: 0x80000 };
 const MOD_ALIAS = { command: "cmd", "⌘": "cmd", control: "ctrl", alt: "option", opt: "option", "⌥": "option", "⇧": "shift" };
 // Shortcuts allowed with a modifier. Left out on purpose: Cmd+Q/W (quit/close, can lose work), Cmd+Delete (moves
 // files to the Trash), Cmd+Return (sends in many apps), Cmd+Option+Esc (Force Quit), Ctrl+Cmd+Q (locks the Mac).
+// Cmd+Space too: Spotlight runs its top result on Return, so BOON opens apps with its own "open" instead.
 const COMBOS = new Set(["cmd+a", "cmd+c", "cmd+v", "cmd+x", "cmd+z", "cmd+shift+z", "cmd+f", "cmd+g", "cmd+t", "cmd+n",
-  "cmd+l", "cmd+s", "cmd+r", "cmd+b", "cmd+i", "cmd+u", "cmd+space", "cmd+tab", "cmd+shift+tab", "cmd+left", "cmd+right",
+  "cmd+l", "cmd+s", "cmd+r", "cmd+b", "cmd+i", "cmd+u", "cmd+tab", "cmd+shift+tab", "cmd+left", "cmd+right",
   "cmd+up", "cmd+down", "cmd+=", "cmd+-", "cmd+0", "cmd+1", "cmd+2", "cmd+3", "cmd+4", "cmd+5", "cmd+6", "cmd+7", "cmd+8",
   "cmd+9", "option+left", "option+right", "ctrl+tab", "ctrl+shift+tab"]);
-// These only switch apps or open Spotlight, so they're the ones allowed while BOON's own tab is in front.
-const LEAVE_BOON = new Set(["cmd+tab", "cmd+shift+tab", "cmd+space"]);
+// These only switch apps or open a new tab or window, so they're the ones allowed while BOON's own tab is in front.
+const LEAVE_BOON = new Set(["cmd+tab", "cmd+shift+tab", "cmd+t", "cmd+n"]);
 const CARD_NUMBER = "(?:\\d[ -]?){13,19}";
 // Buttons BOON never presses: paying, sending, deleting, signing in, permissions, sharing... The page runs the same
 // pattern (it gets it from here with each picture) on the vision model's reading of a target, and screen-input.js
 // on macOS's own name for what is under the pointer or what Return/Space would press. Korean words sit outside the
 // \b group, since \b only knows English letters.
 const RISKY = "\\b(?:submit|pay(?:ment)?s?|buy|purchase|check[\\s-]?out|place\\s*(?:your\\s*)?order|order\\s*now|send|" +
-  "sign[\\s-]?(?:in|up|on)|log[\\s-]?(?:in|out|on)|continue\\s+with|confirm|(?:un)?subscribe|delete|remove|transfer|donate|agree|accept|allow|" +
-  "install|uninstall|erase|trash|empty|reset|restart|shut\\s*down|force\\s*quit|password|passcode|unlock|share|post|publish|upload|reply|" +
+  "complete\\s*(?:your\\s*)?(?:order|purchase|payment|checkout|booking|sign[\\s-]?up)|book\\s*(?:now|it|this|tickets?|flights?|rooms?|a\\s+\\w+|appointment)|" +
+  "reserv(?:e|ation)s?|upgrade|renew(?:al)?|start\\s*(?:my\\s*|your\\s*)?(?:free\\s*)?trial|" +
+  "sign[\\s-]?(?:in|up|on)|log[\\s-]?(?:in|out|on)|continue\\s+(?:with|as)|confirm|(?:un)?subscribe|delete|remove|discard|transfer|donate|agree|accept|allow|" +
+  "install|uninstall|erase|trash|empty|reset|restart|shut\\s*down|force\\s*quit|password|passcode|unlock|share|post|publish|upload|reply|comments?|" +
   "authori[sz]e|grant|approve|withdraw|deposit|cancel\\s+(?:my\\s+)?(?:subscription|order|membership|plan|account))\\b|" +
-  "결제|구매|주문|구독|보내기|전송|송금|이체|삭제|제거|로그인|로그아웃|회원\\s*가입|가입하기|비밀번호|동의|허용|설치|공유|게시|업로드|답장|탈퇴|해지";
+  "결제|구매|주문|구독|보내기|전송|송금|이체|삭제|제거|로그인|로그아웃|회원\\s*가입|가입하기|비밀번호|동의|허용|설치|공유|게시|업로드|답장|탈퇴|해지|" +
+  "확인|휴지통|비우기|신청|예약";
 const POLICY = { block: BLOCK, blockReturn: BLOCK_RETURN, browsers: BROWSERS, risky: RISKY, card: CARD_NUMBER };
 
 let opts = { getIconWindow: () => null, onBusyStart: null };
@@ -279,11 +289,46 @@ function parseKeys(raw) {
   if (code == null) throw new Refused(`"${raw}" isn't a key BOON knows`);
   const plain = !mods.length && KEYS[name] != null;
   const shiftNav = mods.length === 1 && mods[0] === "shift" && KEYS[name] != null && name !== "delete" && name !== "backspace";
-  if (!plain && !shiftNav && !COMBOS.has(combo)) throw new Refused(`BOON doesn't press ${combo} (only everyday keys and shortcuts like Cmd+C, Cmd+V, Cmd+T, Cmd+Space)`);
+  if (!plain && !shiftNav && !COMBOS.has(combo)) throw new Refused(`BOON doesn't press ${combo} (only everyday keys and shortcuts like Cmd+C, Cmd+V, Cmd+T, Cmd+Tab)`);
   return { code, flags: mods.reduce((f, m) => f | FLAG[m], 0), name, combo };
 }
 
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Same matching as screen-input.js: by name (any case) or bundle id (one ending in "." covers every app under it).
+function listed(a, list) {
+  const names = list.names.map((n) => n.toLowerCase());
+  return !!((a.app && names.includes(a.app.toLowerCase())) || (a.bundle && list.bundles.some((b) => a.bundle === b || (b.endsWith(".") && a.bundle.startsWith(b)))));
+}
+// Opening an app by name: only a real .app in the usual Applications folders, and never one BOON stays out of.
+// It replaces Spotlight (Cmd+Space, type, Return), which runs whatever its top result is, scripts and shortcuts too.
+function findApp(name) {
+  const want = name.toLowerCase().replace(/\.app$/, "") + ".app";
+  const dirs = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", path.join(os.homedir(), "Applications")];
+  try {
+    for (const d of fs.readdirSync("/Applications", { withFileTypes: true })) if (d.isDirectory() && !d.name.endsWith(".app")) dirs.push(path.join("/Applications", d.name));
+  } catch (e) {}
+  for (const dir of dirs) {
+    let names;
+    try { names = fs.readdirSync(dir); } catch (e) { continue; }
+    const hit = names.find((f) => f.toLowerCase() === want);
+    if (hit) return path.join(dir, hit);
+  }
+  return null;
+}
+const run = (cmd, args) => new Promise((resolve, reject) => execFile(cmd, args, { timeout: 15000 }, (err, stdout) => (err ? reject(err) : resolve(String(stdout).trim()))));
+async function openApp(raw) {
+  const name = String(raw || "").trim();
+  if (!/^[\p{L}\p{N} .&+'()-]{1,60}$/u.test(name)) throw new Refused("say the app's name, like Notes or Calculator");
+  const appPath = findApp(name);
+  if (!appPath) throw new Refused(`there's no app called "${name}" in Applications`);
+  const bundle = await run("plutil", ["-extract", "CFBundleIdentifier", "raw", "-o", "-", path.join(appPath, "Contents", "Info.plist")]).catch(() => "");
+  const app = path.basename(appPath, ".app");
+  if (!bundle) throw new Refused(`macOS couldn't say what ${app} is`);
+  if (listed({ app, bundle }, BLOCK)) throw new Refused(`BOON doesn't open ${app}`);
+  await run("open", ["-a", appPath]);
+  return app;
+}
 
 async function shotWithApp(req) {
   const shot = await capture(req);
@@ -344,6 +389,8 @@ async function handle(route, req) {
   }
 
   await needAccessibility();
+  // Every Mac-side check gets the policy, plus BOON's tab title as the page has it now (to know its own tab).
+  const policy = { ...POLICY, boonTitle: String(req.title || "").slice(0, 200) };
   const fail = (out) => {
     if (out.refused === "needs_accessibility") { openSettings("Privacy_Accessibility"); throw new NeedsSetup("accessibility"); }
     if (out.refused) throw new Refused(out.refused);
@@ -352,13 +399,13 @@ async function handle(route, req) {
 
   if (route === "inspect") {
     const p = toScreen(req);
-    const out = await jxa({ cmd: "info", x: p.x, y: p.y });
+    const out = await jxa({ ...policy, cmd: "info", x: p.x, y: p.y });
     return { under: out.under, element: out.element, front_app: out.front.app };
   }
   if (route === "click") {
     const p = toScreen(req);
     const expect = req.expect && typeof req.expect === "object" ? { under: String(req.expect.under || ""), text: String(req.expect.text || "") } : {};
-    const out = fail(await throughIcon(() => jxa({ ...POLICY, cmd: "click", x: p.x, y: p.y, button: req.button === "right" ? "right" : "left", count: req.count === 2 ? 2 : 1, expect })));
+    const out = fail(await throughIcon(() => jxa({ ...policy, cmd: "click", x: p.x, y: p.y, button: req.button === "right" ? "right" : "left", count: req.count === 2 ? 2 : 1, expect })));
     await pause(250);   // lets the app react before the next picture
     return { front_app: out.front.app, element: out.element };
   }
@@ -367,13 +414,13 @@ async function handle(route, req) {
     if (!text) throw new Refused("nothing to type");
     if (text.length > 5000) throw new Refused("that's too much text to type at once");
     if (new RegExp(CARD_NUMBER).test(text)) throw new Refused("that looks like a card number");
-    const out = fail(await jxa({ ...POLICY, cmd: "paste", text }));
-    return { front_app: out.front.app, typed: text.length };
+    const out = fail(await jxa({ ...policy, cmd: "paste", text }));
+    return { front_app: out.front.app, typed: text.length, clipboard_restored: !!out.restored };
   }
   if (route === "key") {
     const k = parseKeys(req.keys);
     const textOnly = (k.name === "delete" || k.name === "backspace" || k.name === "forwarddelete") && !k.flags;
-    const out = fail(await jxa({ ...POLICY, cmd: "key", code: k.code, flags: k.flags, name: k.name, textOnly, allowOnBoon: LEAVE_BOON.has(k.combo) }));
+    const out = fail(await jxa({ ...policy, cmd: "key", code: k.code, flags: k.flags, name: k.name, textOnly, allowOnBoon: LEAVE_BOON.has(k.combo) }));
     await pause(250);
     return { front_app: out.front.app, pressed: k.combo };
   }
@@ -385,9 +432,15 @@ async function handle(route, req) {
     const dir = String(req.direction || "down");
     const dy = dir === "up" ? amount : dir === "down" ? -amount : 0, dx = dir === "left" ? amount : dir === "right" ? -amount : 0;
     if (!dy && !dx) throw new Refused("scroll up, down, left or right");
-    const out = fail(await throughIcon(() => jxa({ ...POLICY, cmd: "scroll", x: p.x, y: p.y, dy, dx })));
+    const out = fail(await throughIcon(() => jxa({ ...policy, cmd: "scroll", x: p.x, y: p.y, dy, dx })));
     await pause(200);
     return { front_app: out.front.app };
+  }
+  if (route === "open") {
+    const app = await openApp(req.app);
+    await pause(1500);   // lets it come to the front
+    const { front } = await jxa({ cmd: "check" }).catch(() => ({ front: { app: "" } }));
+    return { opened: app, front_app: front.app };
   }
   throw new Refused("no such action");
 }
