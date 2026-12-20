@@ -6,6 +6,8 @@ const path = require("path");
 const fs = require("fs");
 const http = require("http");
 const { spawn, execFile } = require("child_process");
+// Computer use: lets BOON's Agent mode see the screen and click/type in apps (see screen-control.js).
+const screenControl = require("./screen-control");
 
 // A raw TCP/HTTP health check, not a browser navigation, so 127.0.0.1 (the server's actual bind address) is fine
 // here even though every browser-facing URL below must be "localhost" to match BOON's existing data origin.
@@ -151,7 +153,12 @@ let lastOpenAt = 0;
 function showIconMenu() {
   const menu = Menu.buildFromTemplate([
     { label: "Work in this document", click: () => openBoon("work_in_doc") },
-    { label: "View the screen", click: () => openBoon("view_screen") },
+    // The picture is taken right now, while the user's own app is still in front, then BOON opens to look at it.
+    // If the user said no to BOON using the screen, BOON doesn't open at all.
+    { label: "View the screen", click: () => screenControl.takeViewShot().then(() => openBoon("view_screen"), (e) => {
+      console.error("View the screen:", e.message);
+      if (e.message !== "you chose not to let BOON use the screen") openBoon("view_screen");
+    }) },
     { label: "Send to BOON", click: () => openBoon() },
     { label: "Focus mode", click: () => openBoon("focus") },
   ]);
@@ -168,6 +175,8 @@ function endDrag() {
     const now = Date.now();
     if (now - lastOpenAt < 600) return;
     lastOpenAt = now;
+    // While BOON is using the screen (the icon glows orange), a tap stops it instead of opening the menu.
+    if (screenControl.isBusy()) return screenControl.stopFromIcon();
     showIconMenu();
   }
 }
@@ -196,6 +205,7 @@ app.whenReady().then(() => {
   // globalShortcut), so Cmd+Q/W keep working everywhere else, and logout or shutdown still quit it normally.
   Menu.setApplicationMenu(null);
   createIconWindow();
+  screenControl.start({ getIconWindow: () => iconWindow });
   // Command+Option+B collided with Chrome's own Bookmark Manager shortcut (jaeyoung hit this, 2026-10-04) —
   // moved to Option+Space, the shortcut the roadmap already named for D12's eventual full app.
   const bound = globalShortcut.register("Alt+Space", () => {

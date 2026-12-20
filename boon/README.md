@@ -146,6 +146,27 @@ ollama pull qwen3:8b
 If a tool-capable model is picked in the model picker, BOON uses that one instead. Without a local one, it uses
 the cloud model (needs the OpenRouter key). The pause button stops a task, and a task stops by itself after 20 steps.
 
+**Using your Mac's screen (computer use).** In Agent mode on the Mac, BOON can look at your screen and click, type,
+press keys and scroll in any app, like a person at the keyboard: "open Calculator and work out 12 times 8 by clicking
+the buttons", "in Notes, make a new note that says buy milk", "look at my screen and tell me what's open". Each step
+shows the picture BOON looked at, with what it clicked outlined. The floating desktop icon does the seeing and
+clicking (`boon/desktop-icon/screen-control.js`), so it has to be running and set up again after this update
+(`boon/desktop-icon/install.sh`). The first time, BOON asks once whether it may use your screen, and macOS asks you to
+turn on **Screen Recording** and **Accessibility** for "Electron" (that's the icon) in System Settings > Privacy &
+Security. It also needs the vision model `ollama pull qwen2.5vl:7b`.
+
+- It only works while a task you typed is running, never in the background, and pictures of your screen only go to
+  the vision model on your Mac, never online.
+- While it's working the icon glows orange. Tap the icon (or press pause) to stop it at once.
+- It won't click or type anything that pays, buys, sends, deletes, signs in, allows a permission or shares, won't
+  touch password or code boxes, won't type a card number, won't press Return in chat and mail apps (it sends), and
+  stays out of Terminal, System Settings, Passwords and Keychain. It types by pasting and puts your clipboard back.
+- It presses everyday keys and safe shortcuts only (Return, Tab, arrows, Cmd+C/V/T/F/Space/Tab...), never Cmd+Q,
+  Cmd+W or Cmd+Delete.
+
+The icon's **View the screen** takes a picture of what you're looking at when you tap it, then BOON describes it and
+asks what you'd like done there.
+
 ## Features
 
 - Streaming replies with Markdown, code blocks and tables; a collapsible "Thinking" section for reasoning models
