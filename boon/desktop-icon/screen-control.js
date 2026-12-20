@@ -9,17 +9,18 @@
 // already running on this Mac as the user could fake those headers, the same trust level BOON's other local pieces
 // (the notify port, the Chrome add-on's bridge) already run on; it is noted here rather than hidden.
 //
-// Safety, on top of the page's own checks (computer-use.js):
-// - Nothing happens in the background: the page asks for a picture or an action only while an Agent task the user
-//   typed is running, and pictures go only to the vision model on this Mac (never online).
-// - The first time ever, a macOS dialog asks the user to allow BOON to use the screen at all.
-// - While BOON is using the screen, the floating icon glows orange; tapping it stops BOON at once (the next action
-//   is refused and the page ends the task).
-// - It refuses to act in apps where one wrong click is costly (Terminal, System Settings, Passwords, ...), refuses
-//   Return in chat and mail apps (it sends), types only through a paste, never into a password box, never a card
-//   number, and presses only an allow-list of keys. screen-input.js re-checks the app actually in front, and under
-//   the pointer, right before each event.
-const { app, desktopCapturer, screen, systemPreferences, clipboard, dialog, shell } = require("electron");
+// Safety, on top of the page's own checks (computer-use.js); screen-input.js re-checks right before each event and
+// says no whenever macOS can't tell it what is there:
+// - Nothing happens in the background: the page asks only while an Agent task the user typed is running, and
+//   pictures go only to the vision model on this Mac (never online).
+// - The first time ever, a dialog asks the user whether BOON may use the screen at all.
+// - From a task's first screen action until it ends, the floating icon is shown and glows orange; tapping it stops
+//   the task at once (the page checks in every few seconds, so it stops even between screen actions).
+// - It stays out of apps where one wrong move is costly (terminals, code editors, System Settings, password
+//   managers, App Store, Claude...), never presses Return or Space onto a risky button, never presses Return in a
+//   chat or mail app or a web page's box (both can send), never types into a password box or types a card number,
+//   and presses only an allow-list of keys.
+const { app, desktopCapturer, screen, systemPreferences, dialog, shell } = require("electron");
 const http = require("http");
 const path = require("path");
 const fs = require("fs");
@@ -29,19 +30,43 @@ const PORT = 6996;
 const ORIGINS = new Set(["http://localhost:6999", "http://127.0.0.1:6999"]);
 const HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
 const CONSENT_FILE = () => path.join(app.getPath("userData"), "computer-use-ok");
-// Kept under ~800k pixels, in multiples of 28 (the vision model's patch size), so the model sees the picture at
-// exactly the size it was sent and its answers come back in these same pixels.
-const MAX_PIXELS = 800000;
-const BUSY_MS = 20000;   // the glow stays on this long after the last action, unless the task ends first
+// Pictures go to the vision model at a size it doesn't resize: multiples of 56 (measured on the Mac, 2026-12-20:
+// 1092x700 came back answered in 1120x728's pixels) and about 1.1M pixels at most. On a 1280x832 screen that's
+// 1288x840, which also found the most targets in that test (7 of 9, against 3 of 9 at 1092x700).
+const MAX_PIXELS = 1100000, GRID = 56;
+const IDLE_MS = 30000;   // busy ends this long after the page's last request or check-in, if it never says "done"
 
-// Apps BOON never clicks, types or presses keys in: a wrong move there can delete files, run commands, change
-// security settings or reveal passwords. Also macOS's own permission and password prompts.
-const BLOCK = ["Terminal", "iTerm2", "iTerm", "Warp", "System Settings", "System Preferences", "Keychain Access", "Passwords",
-  "Disk Utility", "Activity Monitor", "Script Editor", "Automator", "Installer", "Migration Assistant", "Boot Camp Assistant",
-  "SecurityAgent", "coreautha", "UserNotificationCenter", "universalAccessAuthWarn", "loginwindow", "ScreenSaverEngine"];
+// Apps BOON never clicks, types or presses keys in, by name and by bundle id (names change with the Mac's language;
+// a bundle id ending in "." covers every app under it). A wrong move in these can run commands, change security
+// settings, reveal passwords, install things, or drive another AI.
+const BLOCK = {
+  names: ["Terminal", "iTerm2", "iTerm", "Warp", "kitty", "Alacritty", "WezTerm", "Hyper", "Ghostty", "Code", "Visual Studio Code", "Cursor",
+    "Xcode", "System Settings", "System Preferences", "Keychain Access", "Passwords", "1Password", "Bitwarden", "LastPass", "Dashlane",
+    "Disk Utility", "Activity Monitor", "Script Editor", "Automator", "Shortcuts", "Installer", "Migration Assistant", "Boot Camp Assistant",
+    "App Store", "Claude", "ChatGPT", "SecurityAgent", "coreautha", "UserNotificationCenter", "universalAccessAuthWarn", "loginwindow", "ScreenSaverEngine"],
+  bundles: ["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.", "net.kovidgoyal.kitty", "org.alacritty", "io.alacritty", "com.github.wez.wezterm",
+    "co.zeit.hyper", "com.mitchellh.ghostty", "com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.todesktop.", "com.apple.dt.Xcode",
+    "com.apple.systempreferences", "com.apple.Settings", "com.apple.keychainaccess", "com.apple.Passwords", "com.1password.", "com.agilebits.",
+    "com.bitwarden.", "com.lastpass.", "com.dashlane.", "com.apple.DiskUtility", "com.apple.ActivityMonitor", "com.apple.ScriptEditor2",
+    "com.apple.Automator", "com.apple.shortcuts", "com.apple.installer", "com.apple.MigrateAssistant", "com.apple.AppStore",
+    "com.anthropic.", "com.openai.", "com.apple.SecurityAgent", "com.apple.LocalAuthentication.", "com.apple.UserNotificationCenter",
+    "com.apple.universalAccessAuthWarn", "com.apple.loginwindow", "com.apple.ScreenSaver.Engine"],
+};
 // Return sends the message in these.
-const BLOCK_RETURN = ["Messages", "Mail", "Outlook", "Microsoft Outlook", "Spark", "KakaoTalk", "WhatsApp", "Telegram", "Discord",
-  "Slack", "Microsoft Teams", "Signal", "Messenger", "LINE", "WeChat", "Instagram", "Zoom", "zoom.us", "FaceTime"];
+const BLOCK_RETURN = {
+  names: ["Messages", "Mail", "Outlook", "Microsoft Outlook", "Spark", "KakaoTalk", "WhatsApp", "Telegram", "Discord", "Slack",
+    "Microsoft Teams", "Signal", "Messenger", "LINE", "WeChat", "Instagram", "Zoom", "zoom.us", "FaceTime"],
+  bundles: ["com.apple.MobileSMS", "com.apple.mail", "com.microsoft.Outlook", "com.readdle.", "com.kakao.", "net.whatsapp.", "ru.keepcoder.Telegram",
+    "org.telegram.", "com.hnc.Discord", "com.tinyspeck.slackmacgap", "com.microsoft.teams", "org.whispersystems.", "com.facebook.",
+    "jp.naver.line.", "com.tencent.", "us.zoom.", "com.apple.FaceTime"],
+};
+// Web browsers: Return in a web page's box can send or submit it, so it's only pressed in search and address boxes.
+const BROWSERS = {
+  names: ["Google Chrome", "Chrome", "Safari", "Arc", "Firefox", "Microsoft Edge", "Brave Browser", "Opera", "Vivaldi", "Chromium",
+    "Google Chrome for Testing", "Orion", "Zen", "Whale", "Naver Whale"],
+  bundles: ["com.google.Chrome", "com.apple.Safari", "company.thebrowser.", "org.mozilla.", "com.microsoft.edgemac", "com.brave.",
+    "com.operasoftware.", "com.vivaldi.", "org.chromium.", "com.kagi.", "app.zen-browser.", "com.naver.Whale"],
+};
 
 // Keys by macOS key code (US layout; shortcuts use these codes whatever the typing language is).
 const KEYS = { return: 36, enter: 76, tab: 48, space: 49, delete: 51, backspace: 51, escape: 53, forwarddelete: 117,
@@ -57,15 +82,22 @@ const COMBOS = new Set(["cmd+a", "cmd+c", "cmd+v", "cmd+x", "cmd+z", "cmd+shift+
   "cmd+l", "cmd+s", "cmd+r", "cmd+b", "cmd+i", "cmd+u", "cmd+space", "cmd+tab", "cmd+shift+tab", "cmd+left", "cmd+right",
   "cmd+up", "cmd+down", "cmd+=", "cmd+-", "cmd+0", "cmd+1", "cmd+2", "cmd+3", "cmd+4", "cmd+5", "cmd+6", "cmd+7", "cmd+8",
   "cmd+9", "option+left", "option+right", "ctrl+tab", "ctrl+shift+tab"]);
-const CARD_NUMBER = /(?:\d[ -]?){13,19}/;
-// Same words as the page's own check (computer-use.js); screen-input.js runs this on macOS's own name for what is
-// under the pointer, right before clicking. Keep the two in sync.
-const RISKY = "\\b(submit|pay(?:ment)?s?|buy|purchase|checkout|place\\s*order|order\\s*now|send|sign[\\s-]?in|sign[\\s-]?up|log[\\s-]?in|log[\\s-]?out|" +
-  "confirm|subscribe|delete|remove|transfer|donate|agree|accept|allow|install|uninstall|erase|trash|empty|reset|password|passcode|" +
-  "unlock|share|post|publish|upload|authori[sz]e|grant|approve|withdraw|deposit)\\b";
+// These only switch apps or open Spotlight, so they're the ones allowed while BOON's own tab is in front.
+const LEAVE_BOON = new Set(["cmd+tab", "cmd+shift+tab", "cmd+space"]);
+const CARD_NUMBER = "(?:\\d[ -]?){13,19}";
+// Buttons BOON never presses: paying, sending, deleting, signing in, permissions, sharing... The page runs the same
+// pattern (it gets it from here with each picture) on the vision model's reading of a target, and screen-input.js
+// on macOS's own name for what is under the pointer or what Return/Space would press. Korean words sit outside the
+// \b group, since \b only knows English letters.
+const RISKY = "\\b(?:submit|pay(?:ment)?s?|buy|purchase|check[\\s-]?out|place\\s*(?:your\\s*)?order|order\\s*now|send|" +
+  "sign[\\s-]?(?:in|up|on)|log[\\s-]?(?:in|out|on)|continue\\s+with|confirm|(?:un)?subscribe|delete|remove|transfer|donate|agree|accept|allow|" +
+  "install|uninstall|erase|trash|empty|reset|restart|shut\\s*down|force\\s*quit|password|passcode|unlock|share|post|publish|upload|reply|" +
+  "authori[sz]e|grant|approve|withdraw|deposit|cancel\\s+(?:my\\s+)?(?:subscription|order|membership|plan|account))\\b|" +
+  "결제|구매|주문|구독|보내기|전송|송금|이체|삭제|제거|로그인|로그아웃|회원\\s*가입|가입하기|비밀번호|동의|허용|설치|공유|게시|업로드|답장|탈퇴|해지";
+const POLICY = { block: BLOCK, blockReturn: BLOCK_RETURN, browsers: BROWSERS, risky: RISKY, card: CARD_NUMBER };
 
-let opts = { getIconWindow: () => null };
-let busyUntil = 0, busyTimer = null, stoppedTask = null, currentTask = "";
+let opts = { getIconWindow: () => null, onBusyStart: null };
+let busy = false, busyTask = "", idleTimer = null, stoppedTask = null;
 let startGranted = false;   // Screen Recording as it was when this app started (macOS applies a change only on restart)
 
 function iconWin() {
@@ -83,28 +115,36 @@ function showBusy(on) {
   if (!styled.has(wc)) { styled.add(wc); wc.insertCSS(GLOW_CSS).catch(() => {}); }
   wc.executeJavaScript(`document.querySelector(".critter")?.classList.toggle("boon-busy", ${on ? "true" : "false"})`).catch(() => {});
 }
+// Busy from a task's first screen request until the page says it's done (or stops checking in): the glow and the
+// tap-to-stop last the whole task, however long the vision model takes between actions.
 function markBusy(task) {
-  currentTask = task;
-  busyUntil = Date.now() + BUSY_MS;
+  if (!busy || busyTask !== task) {
+    busy = true;
+    busyTask = task;
+    // Shown even if Option+Space hid it: there has to be something to see, and something to tap.
+    if (opts.onBusyStart) { try { opts.onBusyStart(); } catch (e) {} }
+    else { const w = iconWin(); if (w && !w.isVisible()) w.showInactive(); }
+  }
   showBusy(true);
-  clearTimeout(busyTimer);
-  busyTimer = setTimeout(endBusy, BUSY_MS);
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(endBusy, IDLE_MS);
 }
 function endBusy() {
-  busyUntil = 0;
-  clearTimeout(busyTimer);
+  busy = false;
+  busyTask = "";
+  clearTimeout(idleTimer);
   showBusy(false);
 }
-const isBusy = () => Date.now() < busyUntil;
-// A tap on the icon while it glows: stop. The page learns on its next request and ends the task.
+const isBusy = () => busy;
+// A tap on the icon while it glows: stop. The page hears it at its next check-in (every few seconds) and ends the task.
 function stopFromIcon() {
-  stoppedTask = currentTask;
+  stoppedTask = busyTask;
   endBusy();
 }
 
 function jxa(req) {
   return new Promise((resolve, reject) => {
-    execFile("osascript", ["-l", "JavaScript", path.join(__dirname, "screen-input.js"), JSON.stringify(req)], { timeout: 15000 }, (err, stdout) => {
+    execFile("osascript", ["-l", "JavaScript", path.join(__dirname, "screen-input.js"), JSON.stringify(req)], { timeout: 15000, maxBuffer: 1 << 20 }, (err, stdout) => {
       let out;
       try { out = JSON.parse(String(stdout).trim()); } catch (e) { return reject(new Error(err ? "the Mac couldn't run that (" + err.message + ")" : "the Mac's answer was unreadable")); }
       if (!out.ok) return reject(new Error(out.error || "the Mac couldn't do that"));
@@ -150,24 +190,29 @@ async function needAccessibility() {
   openSettings("Privacy_Accessibility");
   throw new NeedsSetup("accessibility");
 }
+let asking = null;
 async function needConsent() {
   if (fs.existsSync(CONSENT_FILE())) return;
-  app.focus({ steal: true });
-  const { response } = await dialog.showMessageBox({
-    type: "question",
-    message: "Let BOON use your screen?",
-    detail: "In Agent mode, BOON can look at your screen and click, type and scroll in your apps to do what you ask, like a person at your keyboard.\n\n" +
-      "• It only does this while a task you typed is running, never in the background.\n" +
-      "• Pictures of your screen go only to the AI model on this Mac, never online.\n" +
-      "• It won't pay, send, delete, sign in or type passwords, and stays out of Terminal, System Settings and Passwords.\n" +
-      "• While it's working, the BOON icon glows orange. Tap it any time to stop.\n\n" +
-      "You'll only be asked this once.",
-    buttons: ["Allow", "Don't allow"],
-    defaultId: 0,
-    cancelId: 1,
-  });
-  if (response !== 0) throw new Refused("you chose not to let BOON use the screen");
-  try { fs.writeFileSync(CONSENT_FILE(), new Date().toISOString()); } catch (e) {}
+  if (asking) return asking;   // one dialog, however many requests arrive while it's up
+  asking = (async () => {
+    app.focus({ steal: true });
+    const { response } = await dialog.showMessageBox({
+      type: "question",
+      message: "Let BOON use your screen?",
+      detail: "In Agent mode, BOON can look at your screen and click, type and scroll in your apps to do what you ask, like a person at your keyboard.\n\n" +
+        "• It only does this while a task you typed is running, never in the background.\n" +
+        "• Pictures of your screen go only to the AI model on this Mac, never online.\n" +
+        "• It won't pay, send, delete, sign in or type passwords, and stays out of Terminal, System Settings and password apps.\n" +
+        "• While it's working, the BOON icon glows orange. Tap it any time to stop.\n\n" +
+        "You'll only be asked this once.",
+      buttons: ["Allow", "Don't allow"],
+      defaultId: 0,
+      cancelId: 1,
+    });
+    if (response !== 0) throw new Refused("you chose not to let BOON use the screen");
+    try { fs.writeFileSync(CONSENT_FILE(), new Date().toISOString()); } catch (e) {}
+  })();
+  try { await asking; } finally { asking = null; }
 }
 
 function displayFor(req) {
@@ -179,11 +224,17 @@ function displayFor(req) {
   return screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
 }
 
+function pictureSize(sw, sh) {
+  const scale = Math.min(1.1, Math.sqrt(MAX_PIXELS / (sw * sh)));
+  let w = Math.max(GRID, Math.round((sw * scale) / GRID) * GRID), h = Math.max(GRID, Math.round((sh * scale) / GRID) * GRID);
+  while (w * h > MAX_PIXELS) { if (w / sw >= h / sh) w -= GRID; else h -= GRID; }
+  return { w, h };
+}
+
 async function capture(req) {
   const d = displayFor(req);
   const { width: sw, height: sh } = d.size;
-  const scale = Math.min(1, Math.sqrt(MAX_PIXELS / (sw * sh)));
-  const w = Math.max(28, Math.floor((sw * scale) / 28) * 28), h = Math.max(28, Math.floor((sh * scale) / 28) * 28);
+  const { w, h } = pictureSize(sw, sh);
   const win = iconWin();
   // The icon steps out of the picture for a moment, so the model never mistakes it for part of an app.
   if (win) win.setOpacity(0);
@@ -200,9 +251,10 @@ async function capture(req) {
   const size = img.getSize();
   if (size.width !== w || size.height !== h) img = img.resize({ width: w, height: h, quality: "best" });
   return {
-    image: "data:image/jpeg;base64," + img.toJPEG(75).toString("base64"),
+    image: "data:image/jpeg;base64," + img.toJPEG(80).toString("base64"),
     image_w: w, image_h: h,
     display_id: d.id, screen_x: d.bounds.x, screen_y: d.bounds.y, screen_w: sw, screen_h: sh,
+    risky: RISKY,
   };
 }
 
@@ -239,6 +291,14 @@ async function shotWithApp(req) {
   return Object.assign(shot, { front_app: front.app });
 }
 
+// While BOON clicks or scrolls, clicks pass straight through the floating icon, so a target under it is reached
+// (the model never saw the icon, which steps out of every picture) and BOON can't tap its own stop button.
+async function throughIcon(work) {
+  const w = iconWin();
+  if (w) w.setIgnoreMouseEvents(true);
+  try { return await work(); } finally { if (w && !w.isDestroyed()) w.setIgnoreMouseEvents(false); }
+}
+
 // View the screen, from the icon's menu: the picture has to be taken now, while the user's own app is still in
 // front, before BOON's tab comes forward and covers it. BOON's page collects it once, through the "view" route.
 const VIEW_TTL_MS = 60000;
@@ -260,10 +320,15 @@ async function handle(route, req) {
       busy: isBusy(),
     };
   }
-  if (route === "done") { if (!req.task || req.task === currentTask) endBusy(); return {}; }
-
   const task = String(req.task || "");
+  if (route === "done") { if (!task || task === busyTask) endBusy(); return {}; }
   if (stoppedTask !== null && stoppedTask === task) throw new Refused("stopped");
+  if (route === "heartbeat") {
+    // The page checks in every few seconds while a task that has used the screen runs: it keeps the glow on, and
+    // it's how a tap on the icon reaches the page even while BOON is busy with something else.
+    if (busy && task === busyTask) markBusy(task);
+    return {};
+  }
   stoppedTask = null;   // a new task after a stop starts fresh
   await needConsent();
   await needScreen();
@@ -292,7 +357,8 @@ async function handle(route, req) {
   }
   if (route === "click") {
     const p = toScreen(req);
-    const out = fail(await jxa({ cmd: "click", x: p.x, y: p.y, button: req.button === "right" ? "right" : "left", count: req.count === 2 ? 2 : 1, block: BLOCK, risky: RISKY }));
+    const expect = req.expect && typeof req.expect === "object" ? { under: String(req.expect.under || ""), text: String(req.expect.text || "") } : {};
+    const out = fail(await throughIcon(() => jxa({ ...POLICY, cmd: "click", x: p.x, y: p.y, button: req.button === "right" ? "right" : "left", count: req.count === 2 ? 2 : 1, expect })));
     await pause(250);   // lets the app react before the next picture
     return { front_app: out.front.app, element: out.element };
   }
@@ -300,24 +366,14 @@ async function handle(route, req) {
     const text = String(req.text ?? "");
     if (!text) throw new Refused("nothing to type");
     if (text.length > 5000) throw new Refused("that's too much text to type at once");
-    if (CARD_NUMBER.test(text)) throw new Refused("that looks like a card number");
-    // Typing is a paste: it handles every language and emoji the same, and it can't press Return by accident
-    // (a line break in pasted text is just a line break). The user's own clipboard is put back right after.
-    const saved = { text: clipboard.readText(), image: clipboard.readImage() };
-    clipboard.writeText(text);
-    try {
-      const out = fail(await jxa({ cmd: "key", code: LETTERS.v, flags: FLAG.cmd, name: "v", paste: true, block: BLOCK }));
-      await pause(600);
-      return { front_app: out.front.app, typed: text.length };
-    } finally {
-      if (!saved.image.isEmpty()) clipboard.writeImage(saved.image);
-      else clipboard.writeText(saved.text || "");
-    }
+    if (new RegExp(CARD_NUMBER).test(text)) throw new Refused("that looks like a card number");
+    const out = fail(await jxa({ ...POLICY, cmd: "paste", text }));
+    return { front_app: out.front.app, typed: text.length };
   }
   if (route === "key") {
     const k = parseKeys(req.keys);
     const textOnly = (k.name === "delete" || k.name === "backspace" || k.name === "forwarddelete") && !k.flags;
-    const out = fail(await jxa({ cmd: "key", code: k.code, flags: k.flags, name: k.name, block: BLOCK, blockReturn: BLOCK_RETURN, textOnly }));
+    const out = fail(await jxa({ ...POLICY, cmd: "key", code: k.code, flags: k.flags, name: k.name, textOnly, allowOnBoon: LEAVE_BOON.has(k.combo) }));
     await pause(250);
     return { front_app: out.front.app, pressed: k.combo };
   }
@@ -329,7 +385,7 @@ async function handle(route, req) {
     const dir = String(req.direction || "down");
     const dy = dir === "up" ? amount : dir === "down" ? -amount : 0, dx = dir === "left" ? amount : dir === "right" ? -amount : 0;
     if (!dy && !dx) throw new Refused("scroll up, down, left or right");
-    const out = fail(await jxa({ cmd: "scroll", x: p.x, y: p.y, dy, dx, block: BLOCK }));
+    const out = fail(await throughIcon(() => jxa({ ...POLICY, cmd: "scroll", x: p.x, y: p.y, dy, dx })));
     await pause(200);
     return { front_app: out.front.app };
   }
@@ -379,4 +435,4 @@ function start(o) {
   return { isBusy, stopFromIcon, takeViewShot };
 }
 
-module.exports = { start, isBusy, stopFromIcon, takeViewShot, parseKeys, BLOCK, BLOCK_RETURN, RISKY };
+module.exports = { start, isBusy, stopFromIcon, takeViewShot, parseKeys, pictureSize, POLICY, RISKY };

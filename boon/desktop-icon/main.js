@@ -205,7 +205,8 @@ app.whenReady().then(() => {
   // globalShortcut), so Cmd+Q/W keep working everywhere else, and logout or shutdown still quit it normally.
   Menu.setApplicationMenu(null);
   createIconWindow();
-  screenControl.start({ getIconWindow: () => iconWindow });
+  // While BOON uses the screen the icon must be on screen (glowing, and tappable to stop it), even if Option+Space hid it.
+  screenControl.start({ getIconWindow: () => iconWindow, onBusyStart: reassertVisible });
   // Command+Option+B collided with Chrome's own Bookmark Manager shortcut (jaeyoung hit this, 2026-10-04) —
   // moved to Option+Space, the shortcut the roadmap already named for D12's eventual full app.
   const bound = globalShortcut.register("Alt+Space", () => {

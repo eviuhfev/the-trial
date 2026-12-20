@@ -1,21 +1,22 @@
-// BOON computer use, the page side: Agent-mode tools that look at the user's Mac screen and click, type, press keys
-// and scroll in any app, like a person at the keyboard. The Mac side lives in the desktop icon app
-// (boon/desktop-icon/screen-control.js), which takes the pictures and posts the clicks; this file decides what to
-// do with them. index.html loads it before its own script and calls window.boonComputerUse(api) while it is still
-// filling in TOOLS, so these tools are part of the one fixed tool list the local model caches.
+// BOON computer use, the page side: one Agent-mode tool, `screen`, that looks at the user's Mac screen and clicks,
+// types, presses keys and scrolls in any app, like a person at the keyboard. The Mac side lives in the desktop icon
+// app (boon/desktop-icon/screen-control.js), which takes the pictures and posts the clicks; this file decides what
+// to do with them. index.html loads it before its own script and calls window.boonComputerUse(api) while it is still
+// filling in TOOLS, so the tool is part of the one fixed tool list the local model caches. It's one tool with a
+// command, not five, because every tool's description is re-read on every task and room on the Mac is tight.
 //
-// How a click works: the screen picture goes to the vision model on this Mac (qwen2.5vl, the same one browser_click
-// uses), which says where the described thing is and what it's labelled. That label, the description the agent gave,
-// and macOS's own name for what's under that point must all pass the risky-words check before anything is clicked;
-// screen-control.js and screen-input.js then re-check the app in front and under the pointer before the event fires.
-// Pictures are never sent online, and none of this runs unless an Agent task the user typed is running.
+// How a click works: the screen picture goes to the vision model on this Mac (qwen2.5vl), which says where the
+// described thing is. A close-up of that spot, outlined, goes back to the model to read what it really says and
+// whether it's the thing asked for (the first answer alone also "finds" things that aren't there). The agent's
+// description, that reading and macOS's own name for what's at that point must all pass the risky-words check;
+// screen-control.js and screen-input.js then re-check, right before the click, that the same thing is still there.
+// Pictures never leave the Mac, and none of this runs unless an Agent task the user typed is running.
 (function () {
   "use strict";
   const SCREEN = "http://127.0.0.1:6996/";
-  // Keep in sync with screen-control.js's RISKY (its copy runs on macOS's own name for the thing under the pointer).
-  const RISKY = /\b(submit|pay(?:ment)?s?|buy|purchase|checkout|place\s*order|order\s*now|send|sign[\s-]?in|sign[\s-]?up|log[\s-]?in|log[\s-]?out|confirm|subscribe|delete|remove|transfer|donate|agree|accept|allow|install|uninstall|erase|trash|empty|reset|password|passcode|unlock|share|post|publish|upload|authori[sz]e|grant|approve|withdraw|deposit)\b/i;
-  const SECRET_BOX = /pass(word|code)|\bpin\b|security code|\bcvv\b|\bcvc\b|card number|one[- ]time code|2fa|verification code/i;
+  const SECRET_BOX = /pass(word|code)|\bpin\b|security code|\bcvv\b|\bcvc\b|card number|one[- ]time code|2fa|verification code|비밀번호|인증\s*번호|암호/i;
   const SHOTS_KEPT = 12;   // thumbnails shown in the steps (memory only, never saved with the chat)
+  const COMMANDS = ["look", "click", "double_click", "right_click", "type", "press", "scroll"];
 
   const SETUP = {
     screen_recording: "BOON needs Screen Recording turned on for its desktop icon first. System Settings just opened at Privacy & Security > " +
@@ -27,36 +28,137 @@
   window.boonComputerUse = function (api) {
     const shots = new Map();
     let viewPending = false;   // the next look uses the picture the icon took when View the screen was tapped
+    let beatTask = "", beatTimer = null;
 
     const stopped = () => new DOMException("Stopped", "AbortError");
     const checkStop = () => { if (api.signal()?.aborted) throw stopped(); };
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const post = (route, body, signal) => fetch(SCREEN + route, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-BOON-Screen": "1" }, body: JSON.stringify(body), signal,
+    });
+
+    // While a task that has used the screen runs, check in with the icon every few seconds: it keeps the glow on
+    // through long vision-model waits, and a tap on the icon stops the task even while it's doing something else.
+    function stopBeat() { clearInterval(beatTimer); beatTimer = null; beatTask = ""; }
+    function startBeat(task) {
+      if (beatTask === task) return;
+      stopBeat();
+      beatTask = task;
+      beatTimer = setInterval(async () => {
+        if (api.signal()?.aborted || api.taskId() !== task) return stopBeat();
+        try {
+          const j = await (await post("heartbeat", { task })).json();
+          if (j.kind === "stopped" && beatTask === task) { stopBeat(); api.stopTask(); }
+        } catch (e) {}
+      }, 3000);
+    }
 
     async function call(route, body, retried = false) {
       checkStop();
+      const task = api.taskId();
       let res;
       try {
-        res = await fetch(SCREEN + route, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-BOON-Screen": "1" },
-          body: JSON.stringify({ ...body, task: api.taskId() }),
-          signal: api.signal(),
-        });
+        res = await post(route, { ...body, task }, api.signal());
       } catch (e) {
         if (e.name === "AbortError") throw e;
         // Not running: the "Desktop icon" button's own route starts it (needs the Chrome add-on); then try once more.
         if (!retried && api.hasLock()) {
           try { await api.macAction("open_icon", {}); await sleep(4000); return call(route, body, true); } catch (e2) { if (e2.name === "AbortError") throw e2; }
         }
-        throw new Error("BOON's desktop icon isn't running, and it's what lets BOON see and use the screen. Tell the user to click \"Desktop icon\" in BOON's sidebar (or run boon/desktop-icon/install.sh once), then ask again.");
+        throw new Error("BOON's desktop icon isn't running, and it's what lets BOON see and use the screen. Tell the user to click \"Desktop icon\" in BOON's sidebar, then ask again.");
       }
       const j = await res.json().catch(() => ({ ok: false, error: "the desktop icon sent back something unreadable" }));
-      if (j.ok) return j;
-      if (j.kind === "stopped") { api.stopTask(); throw stopped(); }
+      if (j.ok) { startBeat(task); return j; }
+      if (j.kind === "stopped") { stopBeat(); api.stopTask(); throw stopped(); }
       if (j.kind === "setup" && j.error === "restarting" && !retried) { await sleep(4500); return call(route, body, true); }
       if (j.kind === "setup") throw new Error(SETUP[j.error] || "BOON's desktop icon needs a permission first. Tell the user to check System Settings > Privacy & Security.");
-      if (j.kind === "refused") throw new Error(`Refused: ${j.error}. Tell the user to do that step themselves.`);
+      if (j.kind === "refused") throw new Error(`Refused: ${j.error}. If that's a step the task needs, tell the user to do it themselves.`);
       throw new Error(j.error || "Couldn't do that on the screen.");
+    }
+
+    // ----- the vision model on this Mac -----
+    // Its own call rather than index.html's callVisionModel: it must never pick a ":cloud" model (Ollama lists those
+    // with the local ones, but they run online), and it answers at temperature 0 so the same picture gets the same answer.
+    function visionModel() {
+      const names = api.localModelNames().filter((n) => !/(^|[:-])cloud\b/i.test(n));
+      return names.find((n) => /^qwen2\.5vl:7b$/i.test(n)) || names.find((n) => /^qwen2\.5vl\b/i.test(n)) || names.find((n) => /qwen.*vl\b/i.test(n));
+    }
+    async function see(image, prompt) {
+      const model = visionModel();
+      if (!model) throw new Error('BOON needs the vision model on this Mac to see the screen. Tell the user to run "ollama pull qwen2.5vl:7b" in Terminal, then ask again.');
+      let res;
+      try {
+        res = await fetch(api.ollama + "/api/chat", {
+          method: "POST", signal: api.signal(), headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: prompt, images: [image.slice(image.indexOf(",") + 1)] }],
+            options: { temperature: 0, num_ctx: 4096, num_predict: 300 } }),
+        });
+      } catch (e) {
+        if (e.name === "AbortError") throw e;
+        throw new Error("Couldn't reach Ollama on this Mac. Make sure the Ollama app is running.");
+      }
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok || j.error) throw new Error(`${model} couldn't look at the screen (${j.error || res.status}).`);
+      checkStop();
+      return String(j.message?.content || "").trim();
+    }
+    const jsonField = (reply, name) => {
+      const m = new RegExp(`"${name}"\\s*:\\s*("((?:[^"\\\\]|\\\\.)*)"|true|false|null|\\[[^\\]]*\\])`).exec(reply);
+      if (!m) return undefined;
+      if (m[2] != null) return m[2].replace(/\\"/g, '"');
+      if (m[1] === "true" || m[1] === "false") return m[1] === "true";
+      if (m[1] === "null") return null;
+      return (m[1].match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
+    };
+
+    // Where `target` is: Qwen2.5-VL's own grounding answer, a bbox_2d in the picture's pixels (the picture is sent at
+    // a size the model doesn't resize, so those are the picture's own pixels).
+    async function locate(shot, target) {
+      const reply = await see(shot.image, `This is a screenshot of a Mac screen, ${shot.image_w}x${shot.image_h} pixels. Locate this on it: "${target}". ` +
+        `Reply with JSON only, like {"bbox_2d": [x1, y1, x2, y2], "label": "the words or name shown on it"}, in this image's pixels. ` +
+        `If it isn't on the screen, reply {"bbox_2d": null}.`);
+      let nums = jsonField(reply, "bbox_2d");
+      // Now and then the answer is bare numbers rather than the JSON asked for.
+      if (nums === undefined && !/null|not (found|visible|on)/i.test(reply)) nums = (reply.match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
+      const notFound = () => new Error(`Couldn't find "${target}" on the screen${shot.front_app ? ` (${shot.front_app} is in front)` : ""}. Look at the screen to see what's there.`);
+      if (!Array.isArray(nums) || nums.length < 4) throw notFound();
+      const clamp = (v, max) => Math.min(max, Math.max(0, v));
+      const box = [clamp(Math.min(nums[0], nums[2]), shot.image_w), clamp(Math.min(nums[1], nums[3]), shot.image_h),
+        clamp(Math.max(nums[0], nums[2]), shot.image_w), clamp(Math.max(nums[1], nums[3]), shot.image_h)];
+      if (box[2] - box[0] < 2 || box[3] - box[1] < 2) throw notFound();
+      return { x: Math.round((box[0] + box[2]) / 2), y: Math.round((box[1] + box[3]) / 2), box };
+    }
+
+    // A close-up around the box, outlined in red, sized in multiples of 56 like the full picture.
+    async function closeUp(shot, box) {
+      const img = new Image();
+      img.src = shot.image;
+      await img.decode();
+      const bw = box[2] - box[0], bh = box[3] - box[1], pad = Math.max(40, Math.max(bw, bh) * 0.6);
+      const x1 = Math.max(0, box[0] - pad), y1 = Math.max(0, box[1] - pad);
+      const x2 = Math.min(shot.image_w, box[2] + pad), y2 = Math.min(shot.image_h, box[3] + pad);
+      const scale = Math.min(3, Math.max(1, 448 / Math.max(x2 - x1, y2 - y1)));
+      const round56 = (v) => Math.max(112, Math.round(v / 56) * 56);
+      const cw = round56((x2 - x1) * scale), ch = round56((y2 - y1) * scale);
+      const c = document.createElement("canvas");
+      c.width = cw; c.height = ch;
+      const g = c.getContext("2d");
+      g.drawImage(img, x1, y1, x2 - x1, y2 - y1, 0, 0, cw, ch);
+      const sx = cw / (x2 - x1), sy = ch / (y2 - y1);
+      g.strokeStyle = "#ff2020";
+      g.lineWidth = 3;
+      g.strokeRect((box[0] - x1) * sx - 3, (box[1] - y1) * sy - 3, bw * sx + 6, bh * sy + 6);
+      return c.toDataURL("image/jpeg", 0.9);
+    }
+    async function confirmTarget(shot, p, target) {
+      const reply = await see(await closeUp(shot, p.box), "This is a close-up of part of a Mac screen. Look only at the thing inside the red box. " +
+        `Reply with JSON only: {"label": "the exact words written on it, or what its icon shows if it has no words", "is_target": true or false}, ` +
+        `where is_target says whether it is: "${target}".`);
+      const label = String(jsonField(reply, "label") || "").trim();
+      if (jsonField(reply, "is_target") !== true) {
+        throw new Error(`Couldn't find "${target}" on the screen${label ? ` (the closest thing was "${label.slice(0, 60)}")` : ""}. Look at the screen to see what's there.`);
+      }
+      return label;
     }
 
     function keepShot(s, shot, box) {
@@ -81,164 +183,96 @@
       return call("screenshot", {});
     }
 
-    function onlyLocal() {
-      if (!api.agentIsLocal()) throw new Error("Screen tools only run with an AI model on this Mac, so the screen never leaves it.");
-    }
-
-    // Asks the vision model where `target` is. Qwen2.5-VL's own grounding answer is a bbox_2d in the picture's
-    // pixels; the picture is sent at a size the model doesn't resize, so those pixels are the picture's own.
-    async function locate(shot, target) {
-      const prompt = `This is a screenshot of a Mac screen, ${shot.image_w}x${shot.image_h} pixels. Locate this on it: "${target}". ` +
-        `Reply with JSON only, like {"bbox_2d": [x1, y1, x2, y2], "label": "the words or name shown on it"}, in this image's pixels. ` +
-        `If it isn't on the screen, reply {"bbox_2d": null}.`;
-      const reply = await api.callVisionModel(shot.image, prompt);
-      checkStop();
-      const boxText = (/"?bbox_2d"?\s*:\s*\[([^\]]*)\]/.exec(reply) || [])[1] ?? (/null/.test(reply) ? "" : reply);
-      const nums = (String(boxText).match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
-      const label = (/"label"\s*:\s*"([^"]*)"/.exec(reply) || [])[1] || "";
-      let box;
-      if (nums.length >= 4) box = nums.slice(0, 4);
-      else if (nums.length >= 2) box = [nums[0] - 4, nums[1] - 4, nums[0] + 4, nums[1] + 4];
-      else throw new Error(`Couldn't find "${target}" on the screen${shot.front_app ? ` (${shot.front_app} is in front)` : ""}. Call look_at_screen to see what's there.`);
-      const clamp = (v, max) => Math.min(max, Math.max(0, v));
-      box = [clamp(Math.min(box[0], box[2]), shot.image_w), clamp(Math.min(box[1], box[3]), shot.image_h), clamp(Math.max(box[0], box[2]), shot.image_w), clamp(Math.max(box[1], box[3]), shot.image_h)];
-      return { x: Math.round((box[0] + box[2]) / 2), y: Math.round((box[1] + box[3]) / 2), box, label };
-    }
-    // The point picked from a picture, in that picture's own terms, which screen-control.js turns into screen points.
-    const at = (shot, p) => ({ x: p.x, y: p.y, image_w: shot.image_w, image_h: shot.image_h, display_id: shot.display_id });
-
-    function riskOf(...texts) {
-      for (const t of texts) {
-        const m = RISKY.exec(String(t || ""));
-        if (m) return `"${String(t).trim().slice(0, 60)}"`;
-      }
-      return "";
-    }
-
-    // Finds `target`, checks it, and returns where it is, ready for a click.
+    // Finds `target`, makes sure it's really there and safe, and returns where to click with what to expect there.
     async function findSafe(s, target, what) {
       const shot = await picture();
       const p = await locate(shot, target);
       keepShot(s, shot, p.box);
-      const look = await call("inspect", at(shot, p)).catch((e) => { if (e.name === "AbortError") throw e; return {}; });
-      const macName = look.element ? look.element.text : "";
-      if (SECRET_BOX.test(`${target} ${p.label} ${macName}`) || look.element?.subrole === "AXSecureTextField") throw new Error("Won't touch a password or code box. Tell the user to do that step themselves.");
-      const risk = riskOf(target, p.label, macName);
-      if (risk) throw new Error(`Won't ${what} ${risk}: it looks like paying, sending, deleting, signing in or a permission. Tell the user to do that step themselves.`);
-      return { shot, p, front: look.front_app || shot.front_app || "" };
+      const label = await confirmTarget(shot, p, target);
+      const look = await call("inspect", { x: p.x, y: p.y, image_w: shot.image_w, image_h: shot.image_h, display_id: shot.display_id });
+      const macName = look.element?.text || "";
+      if (!label && !macName) throw new Error(`Couldn't tell what "${target}" is, so BOON won't ${what} it. Tell the user to do that step.`);
+      const all = `${target} ${label} ${macName}`;
+      if (SECRET_BOX.test(all) || look.element?.subrole === "AXSecureTextField") throw new Error("Won't touch a password or code box. Tell the user to do that step themselves.");
+      const risky = new RegExp(shot.risky || "\\b(?:pay|buy|send|delete|sign[\\s-]?in|log[\\s-]?in|password)\\b", "i");
+      for (const t of [target, label, macName]) {
+        if (t && risky.test(t)) throw new Error(`Won't ${what} "${t.slice(0, 60)}": it looks like paying, sending, deleting, signing in, sharing or a permission. Tell the user to do that step themselves.`);
+      }
+      return { shot, p, expect: { under: look.under?.bundle || look.under?.app || "", text: macName } };
+    }
+    const at = (shot, p) => ({ x: p.x, y: p.y, image_w: shot.image_w, image_h: shot.image_h, display_id: shot.display_id });
+
+    function guard() {
+      if (api.isBackground?.()) throw new Error("BOON only uses the screen for a task the user typed in the chat, not for a routine or background task.");
+      const model = api.agentModelId() || "";
+      if (/(^|[:-])cloud\b/i.test(model) || !api.agentIsLocal()) throw new Error("The screen tool only runs with an AI model on this Mac, so the screen never leaves it.");
+      api.markScreenSeen?.();
     }
 
-    const T = api.TOOLS;
-    T.look_at_screen = {
-      label: "Looked at the screen",
+    api.TOOLS.screen = {
+      label: "Used the screen",
       spec: {
-        description: "Take a picture of the user's Mac screen and describe it, or answer a question about it. Use it before clicking anything, and again after an action to check it worked.",
+        description: "See and use the user's Mac screen in any app, like a person. command: look (describe it; text = optional question), " +
+          "click / double_click / right_click (target), type (text; target = box to click first), press (keys, e.g. 'return', 'tab', 'cmd+t', 'cmd+space'), " +
+          "scroll (direction; optional target). Look first, and again to check.",
         parameters: { type: "object", properties: {
-          question: { type: "string", description: "Optional: what to find out, e.g. 'is the Calculator open?'" },
-        } },
-      },
-      show: (a) => a.question || "",
-      extraHtml,
-      run: async (a, s) => {
-        onlyLocal();
-        const shot = await picture();
-        keepShot(s, shot);
-        const q = String(a.question || "").trim().slice(0, 300);
-        const prompt = `This is a screenshot of the user's Mac screen. ${q ? `Answer this about it: ${q}` : "Describe what's on it: which app and window are in front, and the main buttons, boxes and text a person could click or read."} ` +
-          "Be brief and concrete, under 120 words. Don't guess at anything you can't see.";
-        const said = await api.callVisionModel(shot.image, prompt);
-        return `${shot.front_app ? `Front app: ${shot.front_app}.\n` : ""}${said}`;
-      },
-    };
-    T.click_on_screen = {
-      label: "Clicked on the screen",
-      spec: {
-        description: "Click something on the user's Mac screen, in any app, described in plain words (e.g. 'the 7 button' or 'the New Note button'). " +
-          "Refuses anything that pays, sends, deletes, signs in, allows a permission, or a password box.",
-        parameters: { type: "object", properties: {
-          target: { type: "string", description: "Plain description of what to click" },
-          button: { type: "string", enum: ["left", "right", "double"], description: "Optional: right-click, or double-click to open something" },
-        }, required: ["target"] },
-      },
-      show: (a) => a.target || "",
-      extraHtml,
-      run: async (a, s) => {
-        onlyLocal();
-        const target = String(a.target || "").trim();
-        if (!target) throw new Error("Say what to click.");
-        const { shot, p } = await findSafe(s, target, "click");
-        const res = await call("click", { ...at(shot, p), button: a.button === "right" ? "right" : "left", count: a.button === "double" ? 2 : 1 });
-        return `Clicked "${target}"${res.front_app ? ` in ${res.front_app}` : ""}.`;
-      },
-    };
-    T.type_on_screen = {
-      label: "Typed on the screen",
-      spec: {
-        description: "Type text into the app in front on the user's Mac. Give target to click a box first (e.g. 'the search box'); leave it out to type where the cursor already is. Never for passwords or codes.",
-        parameters: { type: "object", properties: {
-          text: { type: "string", description: "The full text to type" },
-          target: { type: "string", description: "Optional: the box to click first" },
-        }, required: ["text"] },
-      },
-      show: (a) => `${a.target ? a.target + ": " : ""}${String(a.text || "").slice(0, 60)}`,
-      extraHtml,
-      run: async (a, s) => {
-        onlyLocal();
-        const text = String(a.text ?? "");
-        if (!text.trim()) throw new Error("Nothing to type.");
-        const target = String(a.target || "").trim();
-        if (target) {
-          const { shot, p } = await findSafe(s, target, "type into");
-          await call("click", { ...at(shot, p), button: "left", count: 1 });
-        }
-        const res = await call("type", { text });
-        return `Typed ${text.length} characters${target ? ` into "${target}"` : ""}${res.front_app ? ` in ${res.front_app}` : ""}.`;
-      },
-    };
-    T.press_keys = {
-      label: "Pressed keys",
-      spec: {
-        description: "Press a key or shortcut on the user's Mac, e.g. 'return', 'tab', 'escape', 'down', 'cmd+t', 'cmd+space' (Spotlight), 'cmd+tab' (back to the previous app). " +
-          "Return is refused in chat and mail apps, since it sends.",
-        parameters: { type: "object", properties: {
-          keys: { type: "string", description: "The key or shortcut, e.g. 'cmd+a'" },
-        }, required: ["keys"] },
-      },
-      show: (a) => a.keys || "",
-      run: async (a) => {
-        onlyLocal();
-        const res = await call("key", { keys: String(a.keys || "") });
-        return `Pressed ${res.pressed}${res.front_app ? ` in ${res.front_app}` : ""}.`;
-      },
-    };
-    T.scroll_screen = {
-      label: "Scrolled the screen",
-      spec: {
-        description: "Scroll the app in front on the user's Mac, or the part of it described in target.",
-        parameters: { type: "object", properties: {
+          command: { type: "string", enum: COMMANDS },
+          target: { type: "string", description: "What to click, in plain words, e.g. 'the 7 button'" },
+          text: { type: "string" },
+          keys: { type: "string" },
           direction: { type: "string", enum: ["up", "down", "left", "right"] },
-          target: { type: "string", description: "Optional: what to scroll, e.g. 'the list of notes'" },
-        }, required: ["direction"] },
+        }, required: ["command"] },
       },
-      show: (a) => `${a.direction || ""}${a.target ? " " + a.target : ""}`,
+      show: (a) => [a.command || a.action, a.target, a.keys, a.direction, a.text && String(a.text).slice(0, 50)].filter(Boolean).join(" · "),
       extraHtml,
       run: async (a, s) => {
-        onlyLocal();
-        let where = {};
+        guard();
+        const command = String(a.command || a.action || "").toLowerCase().trim();
         const target = String(a.target || "").trim();
-        if (target) {
+        if (command === "look") {
           const shot = await picture();
-          const p = await locate(shot, target);
-          keepShot(s, shot, p.box);
-          where = at(shot, p);
+          keepShot(s, shot);
+          const q = String(a.text || a.question || "").trim().slice(0, 300);
+          const said = await see(shot.image, `This is a screenshot of the user's Mac screen. ${q ? `Answer this about it: ${q}` : "Describe what's on it: which app and window are in front, and the main buttons, boxes and text a person could click or read."} ` +
+            "Be brief and concrete, under 120 words. Don't guess at anything you can't see.");
+          return `${shot.front_app ? `Front app: ${shot.front_app}.\n` : ""}${said}`;
         }
-        const res = await call("scroll", { ...where, direction: a.direction, amount: 5 });
-        return `Scrolled ${a.direction}${res.front_app ? ` in ${res.front_app}` : ""}.`;
+        if (command === "click" || command === "double_click" || command === "right_click") {
+          if (!target) throw new Error("Say what to click in target.");
+          const { shot, p, expect } = await findSafe(s, target, "click");
+          const res = await call("click", { ...at(shot, p), expect, button: command === "right_click" ? "right" : "left", count: command === "double_click" ? 2 : 1 });
+          return `Clicked "${target}"${res.front_app ? ` (${res.front_app} is in front)` : ""}.`;
+        }
+        if (command === "type") {
+          const text = String(a.text ?? "");
+          if (!text.trim()) throw new Error("Put what to type in text.");
+          if (target) {
+            const { shot, p, expect } = await findSafe(s, target, "type into");
+            await call("click", { ...at(shot, p), expect, button: "left", count: 1 });
+          }
+          const res = await call("type", { text });
+          return `Typed ${text.length} characters${target ? ` into "${target}"` : ""}${res.front_app ? ` in ${res.front_app}` : ""}.`;
+        }
+        if (command === "press") {
+          const res = await call("key", { keys: String(a.keys || a.text || "") });
+          return `Pressed ${res.pressed}${res.front_app ? ` (${res.front_app} is in front)` : ""}.`;
+        }
+        if (command === "scroll") {
+          let where = {};
+          if (target) {
+            const shot = await picture();
+            const p = await locate(shot, target);
+            keepShot(s, shot, p.box);
+            where = at(shot, p);
+          }
+          const res = await call("scroll", { ...where, direction: a.direction || "down", amount: 5 });
+          return `Scrolled ${a.direction || "down"}${res.front_app ? ` in ${res.front_app}` : ""}.`;
+        }
+        throw new Error(`command must be one of: ${COMMANDS.join(", ")}.`);
       },
     };
-    api.addPrompt(" To use the user's Mac like a person, in any app (not just a browser_open window): look_at_screen to see it, then click_on_screen, type_on_screen, press_keys or scroll_screen, " +
-      "and look_at_screen again to check. BOON itself is a Chrome tab, so first bring the app you need to the front: open_mac_app, or press_keys cmd+space, type_on_screen the app's name, press_keys return. " +
-      "These refuse paying, sending, deleting, signing in, permissions and passwords, and stay out of Terminal and System Settings: if the task needs one of those, tell the user to do that step.");
+    api.addPrompt(" To work in apps on the user's Mac, use screen. BOON is a Chrome tab, so first bring the app forward (open_mac_app, or press cmd+space, type its name, press return). " +
+      "It refuses paying, sending, deleting, signing in and passwords: then tell the user to do that step.");
 
     const style = document.createElement("style");
     style.textContent = ".step-shot { position: relative; margin-top: 8px; max-width: 320px; border-radius: 8px; overflow: hidden; border: 1px solid rgba(255,255,255,.12); }" +
@@ -247,13 +281,14 @@
     document.head.appendChild(style);
 
     return {
-      tools: ["look_at_screen", "click_on_screen", "type_on_screen", "press_keys", "scroll_screen"],
+      tools: ["screen"],
       // View the screen (the desktop icon's menu): the icon took the picture before BOON came to the front, so the
-      // next look_at_screen uses that one instead of a picture of BOON itself.
+      // next look uses that one instead of a picture of BOON itself.
       viewNext() { viewPending = true; },
-      // The task is over: turn the icon's glow off now rather than after its timeout.
+      // The task is over: stop checking in and turn the icon's glow off now.
       taskEnded(task) {
-        fetch(SCREEN + "done", { method: "POST", headers: { "Content-Type": "application/json", "X-BOON-Screen": "1" }, body: JSON.stringify({ task }) }).catch(() => {});
+        if (beatTask === task) stopBeat();
+        post("done", { task }).catch(() => {});
       },
     };
   };

@@ -158,11 +158,16 @@ Security. It also needs the vision model `ollama pull qwen2.5vl:7b`.
 - It only works while a task you typed is running, never in the background, and pictures of your screen only go to
   the vision model on your Mac, never online.
 - While it's working the icon glows orange. Tap the icon (or press pause) to stop it at once.
-- It won't click or type anything that pays, buys, sends, deletes, signs in, allows a permission or shares, won't
-  touch password or code boxes, won't type a card number, won't press Return in chat and mail apps (it sends), and
-  stays out of Terminal, System Settings, Passwords and Keychain. It types by pasting and puts your clipboard back.
+- It won't click or press Return/Space on anything that pays, buys, sends, deletes, signs in, allows a permission
+  or shares (in English or Korean), won't touch password or code boxes, won't type a card number, won't press Return
+  in chat and mail apps or in a web page's box (both can send), and stays out of Terminal, code editors, System
+  Settings, password apps, the App Store and other AI apps. Before each click it checks with macOS that the same thing
+  is still there, and it says no whenever macOS can't tell it what's there. It types by pasting and puts your
+  clipboard back.
 - It presses everyday keys and safe shortcuts only (Return, Tab, arrows, Cmd+C/V/T/F/Space/Tab...), never Cmd+Q,
-  Cmd+W or Cmd+Delete.
+  Cmd+W or Cmd+Delete, and never clicks or presses keys on BOON's own tab.
+- Each look takes the vision model about 15-20 seconds on a 16GB Mac, and a click looks twice (once to find the
+  spot, once close up to check it), so screen tasks are slow but careful.
 
 The icon's **View the screen** takes a picture of what you're looking at when you tap it, then BOON describes it and
 asks what you'd like done there.
