@@ -667,6 +667,7 @@ dialog input:focus { border-color: #4a4f8a; }
   </form>
 </dialog>
 
+<script src="computer-use.js"></script>
 <script>
 (() => {
   "use strict";
@@ -2795,7 +2796,15 @@ dialog input:focus { border-color: #4a4f8a; }
   // chat was already in progress isn't dropped. On a fresh tab, startup (down at loadLocalModels, below)
   // dispatches it once local models are listed, rather than racing that.
   function handleIconMode(mode) {
-    if (mode !== "work_in_doc") return;   // the other modes just open BOON for now, same as before
+    // View the screen: the icon already took a picture of the screen as it was when tapped (before BOON's tab came
+    // forward), and the first screen look of this task uses that picture.
+    if (mode === "view_screen" && computerUse) {
+      setAgentMode(true);
+      setCreateMode(false);
+      if (!controller) { computerUse.viewNext(); send("Look at my screen and tell me briefly what you see, then ask what I'd like you to do there."); }
+      return;
+    }
+    if (mode !== "work_in_doc") return;   // Focus mode just opens BOON for now, same as before
     setAgentMode(true);
     setCreateMode(false);
     if (!controller) send("Read the Google Doc I have open right now and tell me what's in it, then ask what I'd like to add to it.");
@@ -3647,6 +3656,22 @@ dialog input:focus { border-color: #4a4f8a; }
     }
   }
 
+  // Computer use (computer-use.js): look at the Mac's screen and click, type, press keys and scroll in any app,
+  // through the floating desktop icon app. Only where the Mac helper is set up, same as the other Mac tools above,
+  // so the tool list everywhere else stays exactly as it was.
+  const computerUse = hasLock() && window.boonComputerUse ? window.boonComputerUse({
+    TOOLS, macAction, hasLock, ollama: OLLAMA,
+    addPrompt: (t) => { macAgentPrompt += t; },
+    localModelNames: () => localModels.map((m) => m.id.slice(LOCAL.length)),
+    signal: () => controller?.signal,
+    stopTask: () => controller?.abort(),
+    taskId: () => agentMsg?.id || "",
+    agentModelId: () => agentMsg?.model || "",
+    agentIsLocal: () => !!agentModel()?.local,
+    // An answer built from the screen is never sent to a model online later (see runAgent's earlier turns).
+    markScreenSeen: () => { if (agentMsg) agentMsg.screenSeen = true; },
+  }) : null;
+
   const TOOL_SPECS = Object.entries(TOOLS).map(([name, t]) => ({ type: "function", function: { name, ...t.spec } }));
 
   let agentMode = false;
@@ -3697,7 +3722,8 @@ dialog input:focus { border-color: #4a4f8a; }
           `<div class="alert-actions"><button type="button" class="chip-btn primary" data-approve="yes"${off}>Allow</button><button type="button" class="chip-btn" data-approve="no"${off}>Deny</button></div></div>`
         : "";
       const made = s.cid ? `<div class="step-creation" data-cslot="${escapeHtml(s.cid)}"></div>` : "";
-      return `<li class="step ${s.status}"><div class="step-title">${title}</div>${result ? `<div class="step-result">${escapeHtml(result.length > 400 ? result.slice(0, 400) + "…" : result)}</div>` : ""}${made}${card}</li>`;
+      const extra = tool?.extraHtml ? tool.extraHtml(s) : "";   // e.g. what computer use saw on the screen
+      return `<li class="step ${s.status}"><div class="step-title">${title}</div>${result ? `<div class="step-result">${escapeHtml(result.length > 400 ? result.slice(0, 400) + "…" : result)}</div>` : ""}${made}${extra}${card}</li>`;
     }
     return "";
   }
@@ -3906,7 +3932,9 @@ dialog input:focus { border-color: #4a4f8a; }
   // still investigating (model-swap churn between qwen3/vision/gemma3, warm-up, Mac sleep are the live leads).
   // Rough count, checked against the Qwen3 tokenizer and on the high side for English: a token per digit and per
   // Chinese/Japanese/Korean character, 1.5 per other non-English character (accents, emoji), 3.2 other characters a token.
-  const LOCAL_CTX = 8192, REPLY_TOKENS = 600, PAST_TOKENS = 700, PAST_TURNS = 6, TOOL_RESULT_MAX = 2000;
+  // With the screen tool (computer use) on, 512 more: its description takes about 270 tokens of every task, and this
+  // gives that back, so web pages and earlier turns get the same room as before it was added.
+  const LOCAL_CTX = computerUse ? 8704 : 8192, REPLY_TOKENS = 600, PAST_TOKENS = 700, PAST_TURNS = 6, TOOL_RESULT_MAX = 2000;
   const estTokens = (t) => {
     let k = 0, r = 0;
     for (const ch of String(t ?? "")) {
@@ -4011,6 +4039,7 @@ dialog input:focus { border-color: #4a4f8a; }
     // Earlier turns give the agent context; agent turns count as plain user/assistant text.
     let past = chat.messages
       .filter((x) => !x.error && (!x.kind || x.kind === "agent-task" || (x.kind === "agent" && x.content)))
+      .filter((x) => !(x.screenSeen && (!model.local || /(^|[:-])cloud\b/i.test(model.id))))   // what BOON saw on the screen stays on this Mac
       .map(({ role, content }) => ({ role, content }));
     // Leave an earlier "I can't make pictures" out (a note that no picture was made if nothing else was said), so the model
     // doesn't copy it, and "try again" still knows what the picture was.
@@ -4214,6 +4243,7 @@ dialog input:focus { border-color: #4a4f8a; }
       for (const s of m.steps) if (s.status === "running" || s.status === "ask") { s.status = "error"; s.result = "stopped"; }
       controller = null;
       setBusy(false);
+      if (computerUse && m.steps.some((s) => s.type === "tool" && computerUse.tools.includes(s.name))) computerUse.taskEnded(m.id);
       delete m.running;
       m.ms = Date.now() - started;
       touch(m);

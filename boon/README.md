@@ -146,6 +146,37 @@ ollama pull qwen3:8b
 If a tool-capable model is picked in the model picker, BOON uses that one instead. Without a local one, it uses
 the cloud model (needs the OpenRouter key). The pause button stops a task, and a task stops by itself after 20 steps.
 
+**Using your Mac's screen (computer use).** In Agent mode on the Mac, BOON can look at your screen and click, type,
+press keys and scroll in any app, like a person at the keyboard: "open Calculator and work out 12 times 8 by clicking
+the buttons", "in Notes, make a new note that says buy milk", "look at my screen and tell me what's open". Each step
+shows the picture BOON looked at, with what it clicked outlined. The floating desktop icon does the seeing and
+clicking (`boon/desktop-icon/screen-control.js`), so it has to be running and set up again after this update
+(`boon/desktop-icon/install.sh`). The first time, BOON asks once whether it may use your screen, and macOS asks you to
+turn on **Screen Recording** and **Accessibility** for "Electron" (that's the icon) in System Settings > Privacy &
+Security. It also needs the vision model `ollama pull qwen2.5vl:7b`.
+
+- It only works while a task you typed is running, never in the background, and pictures of your screen only go to
+  the vision model on your Mac, never online.
+- While it's working the icon glows orange. Tap the icon (or press pause) to stop it at once.
+- It won't click or press Return/Space on anything that pays, buys, books, sends, deletes, signs in, allows a
+  permission, shares, calls, joins or hands in schoolwork ("Turn in"), in English or Korean, won't click a button
+  macOS has no name for (an icon-only button is often Send), won't touch password or code boxes, won't type a card
+  number, won't press Return in chat and mail apps or in a web page's box (both can send; search and address bars
+  are fine), and stays out of Terminal, code editors, System Settings, password apps, Spotlight, the App Store and
+  other AI apps. It opens apps itself (only real apps in Applications), opens only apps from the Dock, doesn't open
+  files from Finder (no double-click or Open), and never picks Services or Quick Actions menu items. Before each
+  click it checks with macOS that the same thing is still there, and it says no whenever macOS can't tell it what's
+  there.
+- It types by pasting. Your clipboard is put back afterwards only where macOS lets "Electron" read it without asking
+  (its paste setting in Privacy & Security); otherwise the typed text stays on the clipboard.
+- It presses everyday keys and safe shortcuts only (Return, Tab, arrows, Cmd+C/V/T/F/Tab...), never Cmd+Q, Cmd+W or
+  Cmd+Delete, and never clicks or presses keys on BOON's own tab.
+- Each look takes the vision model about 15-20 seconds on a 16GB Mac. A click whose macOS name plainly matches what
+  was asked for takes one look; otherwise it also checks a close-up of the spot, about 10 seconds more.
+
+The icon's **View the screen** takes a picture of what you're looking at when you tap it, then BOON describes it and
+asks what you'd like done there.
+
 ## Features
 
 - Streaming replies with Markdown, code blocks and tables; a collapsible "Thinking" section for reasoning models
