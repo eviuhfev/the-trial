@@ -57,6 +57,8 @@ const BLOCK = {
     "com.anthropic.", "com.openai.", "com.apple.SecurityAgent", "com.apple.LocalAuthentication.", "com.apple.UserNotificationCenter",
     "com.apple.universalAccessAuthWarn", "com.apple.loginwindow", "com.apple.ScreenSaver.Engine",
     "com.apple.Spotlight", "com.raycast.", "com.runningwithcrayons.Alfred", "org.python."],
+  // System Settings' panes run as their own helper processes, each with its own bundle id.
+  patterns: ["^com\\.apple\\.settings\\.", "^com\\.apple\\.preference\\.", "^com\\.apple\\.systempreferences\\.", "Settings\\.extension$", "^com\\.apple\\.Settings\\."],
 };
 // Return sends the message in these.
 const BLOCK_RETURN = {
@@ -104,10 +106,12 @@ const RISKY = "\\b(?:submit|pay(?:ment)?s?|buy|purchase|check[\\s-]?out|place\\s
   "authori[sz]e|grant|approve|withdraw|deposit|cancel\\s+(?:my\\s+)?(?:subscription|order|membership|plan|account)|" +
   // Handing in schoolwork (Google Classroom), bids, posts, closing accounts, throwing away data.
   "turn\\s*in|hand\\s*in|un-?submit|mark\\s*as\\s*(?:done|complete|completed|finished)|(?:re)?assign|place\\s*(?:a\\s*)?bid|bid|" +
-  "(?:re)?tweet|repost|unsend|order\\s*(?:[$₩€£¥]|\\d[\\d.,]*)|deactivate|close\\s*(?:my\\s*|your\\s*)?account|clear\\s*(?:all|history|data|browsing|cache|cookies)|" +
-  "don['’]?t\\s*save|move\\s*to\\s*(?:the\\s*)?(?:bin|trash)|leave\\s*(?:the\\s*)?(?:group|chat|meeting|call|team|server|channel|class)|end\\s*(?:the\\s*)?(?:call|meeting))\\b|" +
+  "(?:re)?tweet|repost|unsend|order\\s*(?:[$₩€£¥]\\s*\\d?|\\d[\\d.,]*)|deactivate|close\\s*(?:my\\s*|your\\s*)?account|clear\\s*(?:all|history|data|browsing|cache|cookies)|" +
+  "don['’]?t\\s*save|move\\s*to\\s*(?:the\\s*)?(?:bin|trash)|leave\\s*(?:the\\s*)?(?:group|chat|meeting|call|team|server|channel|class)|end\\s*(?:the\\s*)?(?:call|meeting)|" +
+  // Calls, going live, joining, replacing files, quitting.
+  "(?:audio\\s*|video\\s*|start\\s*(?:a\\s*)?)?call|dial|facetime|join|go\\s*live|replace|quit)\\b|" +
   "결제|구매|주문|구독|보내기|전송|송금|이체|삭제|제거|로그인|로그아웃|회원\\s*가입|가입하기|비밀번호|동의|허용|설치|공유|게시|업로드|답장|탈퇴|해지|" +
-  "확인|휴지통|비우기|신청|예약|제출|등록|댓글|나가기";
+  "확인|휴지통|비우기|신청|예약|제출|등록|댓글|나가기|발행|올리기|작성\\s*완료|승인|충전|후원|통화|전화|참여|송출";
 const POLICY = { block: BLOCK, blockReturn: BLOCK_RETURN, browsers: BROWSERS, risky: RISKY, card: CARD_NUMBER };
 
 let opts = { getIconWindow: () => null, onBusyStart: null };
@@ -170,7 +174,10 @@ function jxa(req) {
     execFile("osascript", ["-l", "JavaScript", path.join(__dirname, "screen-input.js"), JSON.stringify(req)], { timeout: 15000, maxBuffer: 1 << 20 }, (err, stdout) => {
       let out;
       try { out = JSON.parse(String(stdout).trim()); } catch (e) { return reject(new Error(err ? "the Mac couldn't run that (" + err.message + ")" : "the Mac's answer was unreadable")); }
-      if (Array.isArray(out.woke)) for (const pid of out.woke) wokeBrowsers.add(pid);
+      if (Array.isArray(out.woke) && out.woke.length) {
+        for (const pid of out.woke) wokeBrowsers.add(pid);
+        if (!busy) restBrowsers();   // the task was stopped while this was under way
+      }
       if (!out.ok) return reject(new Error(out.error || "the Mac couldn't do that"));
       resolve(out);
     });
@@ -312,7 +319,8 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 // Same matching as screen-input.js: by name (any case) or bundle id (one ending in "." covers every app under it).
 function listed(a, list) {
   const names = list.names.map((n) => n.toLowerCase());
-  return !!((a.app && names.includes(a.app.toLowerCase())) || (a.bundle && list.bundles.some((b) => a.bundle === b || (b.endsWith(".") && a.bundle.startsWith(b)))));
+  return !!((a.app && names.includes(a.app.toLowerCase())) || (a.bundle && (list.bundles.some((b) => a.bundle === b || (b.endsWith(".") && a.bundle.startsWith(b))) ||
+    (list.patterns || []).some((p) => new RegExp(p).test(a.bundle)))));
 }
 // Opening an app by name: only a real .app in the usual Applications folders, and never one BOON stays out of.
 // It replaces Spotlight (Cmd+Space, type, Return), which runs whatever its top result is, scripts and shortcuts too.
@@ -358,15 +366,19 @@ async function shotWithApp(req) {
   return Object.assign(shot, { front_app: front.app });
 }
 
-// When BOON clicks or scrolls at a spot under the floating icon, that click passes straight through it, so the
-// target is reached (the model never saw the icon, which steps out of every picture) and BOON can't tap its own stop
-// button. Anywhere else the icon stays tappable, so the user can always stop it.
-async function throughIcon(p, work) {
+// When BOON looks at, clicks or scrolls a spot under the floating icon, the icon steps aside for that moment, so
+// macOS names (and the click reaches) what the model saw there, never the icon itself (it steps out of every
+// picture), and BOON can't tap its own stop button. It stays on screen and tappable the whole time.
+async function clearOf(p, work) {
   const w = iconWin();
   const b = w && w.getBounds ? w.getBounds() : null;
   const over = !!b && p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height;
-  if (over) w.setIgnoreMouseEvents(true);
-  try { return await work(); } finally { if (over && !w.isDestroyed()) w.setIgnoreMouseEvents(false); }
+  if (!over) return work();
+  const area = screen.getDisplayNearestPoint({ x: b.x, y: b.y }).workArea || { x: 0, width: 1e5 };
+  const right = b.x + b.width * 2 + 40 <= area.x + area.width;
+  w.setPosition(right ? b.x + b.width + 40 : b.x - b.width - 40, b.y);
+  await pause(80);
+  try { return await work(); } finally { if (!w.isDestroyed()) w.setPosition(b.x, b.y); }
 }
 
 // View the screen, from the icon's menu: the picture has to be taken now, while the user's own app is still in
@@ -415,7 +427,7 @@ async function handle(route, req) {
 
   await needAccessibility();
   // Every Mac-side check gets the policy, plus BOON's tab title as the page has it now (to know its own tab).
-  const policy = { ...POLICY, boonTitle: String(req.title || "").slice(0, 200) };
+  const policy = { ...POLICY, boonTitle: String(req.title || "").slice(0, 200), selfPid: process.pid };
   const fail = (out) => {
     if (out.refused === "needs_accessibility") { openSettings("Privacy_Accessibility"); throw new NeedsSetup("accessibility"); }
     if (out.refused) throw new Refused(out.refused);
@@ -424,13 +436,13 @@ async function handle(route, req) {
 
   if (route === "inspect") {
     const p = toScreen(req);
-    const out = await jxa({ ...policy, cmd: "info", x: p.x, y: p.y });
+    const out = await clearOf(p, () => jxa({ ...policy, cmd: "info", x: p.x, y: p.y }));
     return { under: out.under, element: out.element, front_app: out.front.app };
   }
   if (route === "click") {
     const p = toScreen(req);
     const expect = req.expect && typeof req.expect === "object" ? { under: String(req.expect.under || ""), text: String(req.expect.text || "") } : {};
-    const out = fail(await throughIcon(p, () => jxa({ ...policy, cmd: "click", x: p.x, y: p.y, button: req.button === "right" ? "right" : "left", count: req.count === 2 ? 2 : 1, expect })));
+    const out = fail(await clearOf(p, () => jxa({ ...policy, cmd: "click", x: p.x, y: p.y, button: req.button === "right" ? "right" : "left", count: req.count === 2 ? 2 : 1, expect })));
     await pause(250);   // lets the app react before the next picture
     return { front_app: out.front.app, element: out.element };
   }
@@ -457,7 +469,7 @@ async function handle(route, req) {
     const dir = String(req.direction || "down");
     const dy = dir === "up" ? amount : dir === "down" ? -amount : 0, dx = dir === "left" ? amount : dir === "right" ? -amount : 0;
     if (!dy && !dx) throw new Refused("scroll up, down, left or right");
-    const out = fail(await throughIcon(p, () => jxa({ ...policy, cmd: "scroll", x: p.x, y: p.y, dy, dx })));
+    const out = fail(await clearOf(p, () => jxa({ ...policy, cmd: "scroll", x: p.x, y: p.y, dy, dx })));
     await pause(200);
     return { front_app: out.front.app };
   }

@@ -159,13 +159,14 @@ Security. It also needs the vision model `ollama pull qwen2.5vl:7b`.
   the vision model on your Mac, never online.
 - While it's working the icon glows orange. Tap the icon (or press pause) to stop it at once.
 - It won't click or press Return/Space on anything that pays, buys, books, sends, deletes, signs in, allows a
-  permission, shares or hands in schoolwork ("Turn in"), in English or Korean, won't click a button macOS has no
-  name for (an icon-only button is often Send), won't touch password or code boxes, won't type a card number, won't
-  press Return in chat and mail apps or in a web page's box (both can send; search and address bars are fine), and
-  stays out of Terminal, code editors, System Settings, password apps, Spotlight, the App Store and other AI apps.
-  It opens apps itself (only real apps in Applications) and doesn't open files from Finder (no double-click or
-  Open), and never picks Services or Quick Actions menu items. Before each click it checks with macOS that the same
-  thing is still there, and it says no whenever macOS can't tell it what's there.
+  permission, shares, calls, joins or hands in schoolwork ("Turn in"), in English or Korean, won't click a button
+  macOS has no name for (an icon-only button is often Send), won't touch password or code boxes, won't type a card
+  number, won't press Return in chat and mail apps or in a web page's box (both can send; search and address bars
+  are fine), and stays out of Terminal, code editors, System Settings, password apps, Spotlight, the App Store and
+  other AI apps. It opens apps itself (only real apps in Applications), opens only apps from the Dock, doesn't open
+  files from Finder (no double-click or Open), and never picks Services or Quick Actions menu items. Before each
+  click it checks with macOS that the same thing is still there, and it says no whenever macOS can't tell it what's
+  there.
 - It types by pasting. Your clipboard is put back afterwards only where macOS lets "Electron" read it without asking
   (its paste setting in Privacy & Security); otherwise the typed text stays on the clipboard.
 - It presses everyday keys and safe shortcuts only (Return, Tab, arrows, Cmd+C/V/T/F/Tab...), never Cmd+Q, Cmd+W or

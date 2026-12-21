@@ -34,6 +34,9 @@ const BUTTONS = /^AX(Button|CheckBox|RadioButton|MenuItem|MenuBarItem|Link|PopUp
 // Containers: a window's, page's or group's name is the name of everything in it, not of the spot clicked, so it
 // doesn't count ("Checkout" as a page title says nothing about the button under the pointer).
 const CONTAINERS = /^AX(Window|Sheet|Drawer|Popover|Application|WebArea|ScrollArea|SplitGroup|LayoutArea|Group|Unknown)$/;
+// A button-like parent whose name an icon or a line of text inside it takes. Not a cell or row: those hold several
+// controls (a row's trash icon isn't the row).
+const PRESS_PARENTS = /^AX(Button|CheckBox|RadioButton|MenuItem|MenuBarItem|Link|PopUpButton|MenuButton|DisclosureTriangle)$/;
 // A menu item under one of these runs a workflow, a shortcut or a script.
 const RUNS_THINGS = /^(services|quick actions|서비스|빠른\s*동작)$/i;
 const TEXT_INPUTS = /^AX(TextField|TextArea|ComboBox|SearchField)$/;
@@ -128,11 +131,14 @@ function describe(el) {
       p = axRef(p, "AXParent");
       if (!p) break;
       const w = words(p);
-      if (BUTTONS.test(w.role)) { inside = w.role; if (w.own && !names.includes(w.own)) names.push(w.own); break; }
+      if (/^AX(Cell|Row)$/.test(w.role)) break;
+      if (PRESS_PARENTS.test(w.role)) { inside = w.role; if (w.own && !names.includes(w.own)) names.push(w.own); break; }
     }
   }
   return { role: d.role, subrole: d.subrole, inside, text: names.join(" · ").slice(0, 240) };
 }
+// "System Settings…" in a menu is System Settings.
+const bare = (name) => String(name || "").replace(/\s*(?:\.\.\.|…)$/, "").trim();
 const isTextInput = (el) => !!el && (TEXT_INPUTS.test(el.role) || el.subrole === "AXSearchField");
 // Apps built on Electron only build their accessibility tree once asked to (AXManualAccessibility); Chrome and other
 // browsers only for web content once a screen reader is said to be on (AXEnhancedUserInterface). Without this macOS
@@ -175,7 +181,15 @@ function hit(x, y, req) {
   const pid = pidOf(raw);
   if (!pid) return { under: appAtList(x, y), raw: null };
   const under = Object.assign(appOfPid(pid), { pid });
-  if (wake(under, req)) raw = rawAt(x, y) || raw;
+  if (wake(under, req)) {
+    // The browser builds its tree a little after the mode goes on: look again for up to 3 more seconds.
+    for (let i = 0; i < 6; i++) {
+      raw = rawAt(x, y) || raw;
+      const r = words(raw).role;
+      if (r && !CONTAINERS.test(r)) break;
+      pause(500);
+    }
+  }
   let title = axString(axRef(raw, "AXWindow"), "AXTitle");
   if (!title) { const w = windows().find((v) => Number(v.kCGWindowOwnerPID) === pid && within(v, x, y) && v.kCGWindowName); title = w ? String(w.kCGWindowName) : ""; }
   under.title = title;
@@ -215,7 +229,9 @@ function inList(a, policy) {
   policy = policy || {};
   const names = (policy.names || []).map((n) => n.toLowerCase());
   const bundles = policy.bundles || [];
-  return !!((a.app && names.includes(a.app.toLowerCase())) || (a.bundle && bundles.some((b) => a.bundle === b || (b.endsWith(".") && a.bundle.indexOf(b) === 0))));
+  const app = bare(a.app).toLowerCase();
+  return !!((app && names.includes(app)) || (a.bundle && (bundles.some((b) => a.bundle === b || (b.endsWith(".") && a.bundle.indexOf(b) === 0)) ||
+    (policy.patterns || []).some((p) => new RegExp(p).test(a.bundle)))));
 }
 const BOON_TAB = "BOON's own tab is in front: for a website press cmd+t first, for an app open it";
 // BOON's tab: its title says BOON, except while a focus timer (🎯) or a reminder (⏰) is showing in it, or as the
@@ -231,15 +247,23 @@ function isBoonWindow(title, req) {
 // BOON itself: Cmd+R reloads it and ends the task).
 function refuseWhere(req, front, where) {
   if (where) {
-    const { under, raw } = hit(where.x, where.y, req);
-    if (!under.app && !under.bundle) return "macOS didn't say what's at that spot";
-    if (inList(under, req.block)) return `that spot is on ${under.app || under.bundle}, which BOON doesn't touch`;
-    if (inList(under, req.browsers)) {
+    // Asked two ways: whose element macOS's hit test finds there, and whose window the window list has there. Each
+    // can be wrong alone (a System Settings pane or a Safari page is drawn by a helper process; the Dock keeps a
+    // see-through window over the desktop), so both must pass.
+    const { under: ax, raw } = hit(where.x, where.y, req);
+    const list = appAtList(where.x, where.y);
+    const both = [ax, list].filter((a) => a.app || a.bundle);
+    if (!both.length) return "macOS didn't say what's at that spot";
+    if (req.selfPid && ax.pid === req.selfPid) return "that spot is under BOON's floating icon";
+    for (const a of both) if (inList(a, req.block)) return `that spot is on ${a.app || a.bundle}, which BOON doesn't touch`;
+    const browser = both.find((a) => inList(a, req.browsers));
+    if (browser) {
       // A full-screen browser's tab strip has no title of its own: then go by the browser's front window.
-      const title = under.title || (under.pid ? frontWindow(under.pid).title : "");
+      const title = ax.title || list.title || (browser.pid ? frontWindow(browser.pid).title : "");
       if (!title) return "macOS didn't say which tab that is, so it could be BOON's own";
       if (isBoonWindow(title, req)) return "that spot is on BOON's own tab";
     }
+    const under = ax.app || ax.bundle ? ax : list;
     return { under, target: under, raw };
   }
   const kb = keyboardApp(front);
@@ -416,7 +440,13 @@ function dispatch(req) {
     if (risky(req, el.text)) return out({ refused: `that looks like "${el.text.slice(0, 60)}"` });
     // Opening a file from Finder (or the desktop) could run a program or script; a Dock icon can open a blocked app.
     if (req.count === 2 && place.under.bundle === FINDER) return out({ refused: "BOON doesn't open files from Finder (one could be a program); tell the user to open it" });
-    if (place.under.bundle === DOCK && inList({ app: el.text.split(" · ")[0], bundle: "" }, req.block)) return out({ refused: `BOON doesn't open ${el.text.slice(0, 40)}` });
+    if (place.under.bundle === DOCK) {
+      // From the Dock, only apps (or a minimised window): a folder, file or stack opens files, which could be programs.
+      if (el.role !== "AXDockItem" || !/^AX(Application|MinimizedWindow)DockItem$/.test(el.subrole)) return out({ refused: "BOON only opens apps from the Dock, not files or folders" });
+      if (inList({ app: el.text.split(" · ")[0], bundle: "" }, req.block)) return out({ refused: `BOON doesn't open ${el.text.slice(0, 40)}` });
+    }
+    // Quick Look's "Open with Terminal" and the like.
+    if (/\bopen\s+(?:with|in)\b/i.test(el.text)) return out({ refused: "BOON doesn't open files in other apps (one could be a program); tell the user to open it" });
     if (/^AXMenu(Item|BarItem)$/.test(el.role)) {
       const trail = menuTrail(place.raw);
       if (trail.some((t) => RUNS_THINGS.test(t))) return out({ refused: "items under Services or Quick Actions run workflows and shortcuts" });
