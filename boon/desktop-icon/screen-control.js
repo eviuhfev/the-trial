@@ -101,9 +101,13 @@ const RISKY = "\\b(?:submit|pay(?:ment)?s?|buy|purchase|check[\\s-]?out|place\\s
   "reserv(?:e|ation)s?|upgrade|renew(?:al)?|start\\s*(?:my\\s*|your\\s*)?(?:free\\s*)?trial|" +
   "sign[\\s-]?(?:in|up|on)|log[\\s-]?(?:in|out|on)|continue\\s+(?:with|as)|confirm|(?:un)?subscribe|delete|remove|discard|transfer|donate|agree|accept|allow|" +
   "install|uninstall|erase|trash|empty|reset|restart|shut\\s*down|force\\s*quit|password|passcode|unlock|share|post|publish|upload|reply|comments?|" +
-  "authori[sz]e|grant|approve|withdraw|deposit|cancel\\s+(?:my\\s+)?(?:subscription|order|membership|plan|account))\\b|" +
+  "authori[sz]e|grant|approve|withdraw|deposit|cancel\\s+(?:my\\s+)?(?:subscription|order|membership|plan|account)|" +
+  // Handing in schoolwork (Google Classroom), bids, posts, closing accounts, throwing away data.
+  "turn\\s*in|hand\\s*in|un-?submit|mark\\s*as\\s*(?:done|complete|completed|finished)|(?:re)?assign|place\\s*(?:a\\s*)?bid|bid|" +
+  "(?:re)?tweet|repost|unsend|order\\s*(?:[$₩€£¥]|\\d[\\d.,]*)|deactivate|close\\s*(?:my\\s*|your\\s*)?account|clear\\s*(?:all|history|data|browsing|cache|cookies)|" +
+  "don['’]?t\\s*save|move\\s*to\\s*(?:the\\s*)?(?:bin|trash)|leave\\s*(?:the\\s*)?(?:group|chat|meeting|call|team|server|channel|class)|end\\s*(?:the\\s*)?(?:call|meeting))\\b|" +
   "결제|구매|주문|구독|보내기|전송|송금|이체|삭제|제거|로그인|로그아웃|회원\\s*가입|가입하기|비밀번호|동의|허용|설치|공유|게시|업로드|답장|탈퇴|해지|" +
-  "확인|휴지통|비우기|신청|예약";
+  "확인|휴지통|비우기|신청|예약|제출|등록|댓글|나가기";
 const POLICY = { block: BLOCK, blockReturn: BLOCK_RETURN, browsers: BROWSERS, risky: RISKY, card: CARD_NUMBER };
 
 let opts = { getIconWindow: () => null, onBusyStart: null };
@@ -144,6 +148,15 @@ function endBusy() {
   busyTask = "";
   clearTimeout(idleTimer);
   showBusy(false);
+  restBrowsers();
+}
+// Browsers BOON switched into screen-reader mode (so macOS can name web buttons) go back to normal when the task ends.
+const wokeBrowsers = new Set();
+function restBrowsers() {
+  if (!wokeBrowsers.size) return;
+  const pids = [...wokeBrowsers];
+  wokeBrowsers.clear();
+  jxa({ cmd: "rest", pids }).catch(() => {});
 }
 const isBusy = () => busy;
 // A tap on the icon while it glows: stop. The page hears it at its next check-in (every few seconds) and ends the task.
@@ -157,6 +170,7 @@ function jxa(req) {
     execFile("osascript", ["-l", "JavaScript", path.join(__dirname, "screen-input.js"), JSON.stringify(req)], { timeout: 15000, maxBuffer: 1 << 20 }, (err, stdout) => {
       let out;
       try { out = JSON.parse(String(stdout).trim()); } catch (e) { return reject(new Error(err ? "the Mac couldn't run that (" + err.message + ")" : "the Mac's answer was unreadable")); }
+      if (Array.isArray(out.woke)) for (const pid of out.woke) wokeBrowsers.add(pid);
       if (!out.ok) return reject(new Error(out.error || "the Mac couldn't do that"));
       resolve(out);
     });
@@ -302,8 +316,14 @@ function listed(a, list) {
 }
 // Opening an app by name: only a real .app in the usual Applications folders, and never one BOON stays out of.
 // It replaces Spotlight (Cmd+Space, type, Return), which runs whatever its top result is, scripts and shortcuts too.
+// Everyday short names for apps whose real names are longer.
+const APP_ALIASES = { chrome: "Google Chrome", "google chrome": "Google Chrome", edge: "Microsoft Edge", brave: "Brave Browser",
+  word: "Microsoft Word", excel: "Microsoft Excel", powerpoint: "Microsoft PowerPoint", teams: "Microsoft Teams", outlook: "Microsoft Outlook",
+  kakao: "KakaoTalk", kakaotalk: "KakaoTalk", zoom: "zoom.us", "itunes": "Music", "apple music": "Music", settings: "System Settings" };
 function findApp(name) {
-  const want = name.toLowerCase().replace(/\.app$/, "") + ".app";
+  const lower = name.toLowerCase().replace(/\.app$/, "");
+  if (lower === "finder") return "/System/Library/CoreServices/Finder.app";
+  const want = (APP_ALIASES[lower] || name).toLowerCase().replace(/\.app$/, "") + ".app";
   const dirs = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", path.join(os.homedir(), "Applications")];
   try {
     for (const d of fs.readdirSync("/Applications", { withFileTypes: true })) if (d.isDirectory() && !d.name.endsWith(".app")) dirs.push(path.join("/Applications", d.name));
@@ -326,6 +346,8 @@ async function openApp(raw) {
   const app = path.basename(appPath, ".app");
   if (!bundle) throw new Refused(`macOS couldn't say what ${app} is`);
   if (listed({ app, bundle }, BLOCK)) throw new Refused(`BOON doesn't open ${app}`);
+  // Uninstallers, cleaners and installers change the Mac itself.
+  if (new RegExp(RISKY, "i").test(app) || /uninstall|remov|clean|install/i.test(`${app} ${bundle}`)) throw new Refused(`BOON doesn't open ${app}`);
   await run("open", ["-a", appPath]);
   return app;
 }
@@ -336,12 +358,15 @@ async function shotWithApp(req) {
   return Object.assign(shot, { front_app: front.app });
 }
 
-// While BOON clicks or scrolls, clicks pass straight through the floating icon, so a target under it is reached
-// (the model never saw the icon, which steps out of every picture) and BOON can't tap its own stop button.
-async function throughIcon(work) {
+// When BOON clicks or scrolls at a spot under the floating icon, that click passes straight through it, so the
+// target is reached (the model never saw the icon, which steps out of every picture) and BOON can't tap its own stop
+// button. Anywhere else the icon stays tappable, so the user can always stop it.
+async function throughIcon(p, work) {
   const w = iconWin();
-  if (w) w.setIgnoreMouseEvents(true);
-  try { return await work(); } finally { if (w && !w.isDestroyed()) w.setIgnoreMouseEvents(false); }
+  const b = w && w.getBounds ? w.getBounds() : null;
+  const over = !!b && p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height;
+  if (over) w.setIgnoreMouseEvents(true);
+  try { return await work(); } finally { if (over && !w.isDestroyed()) w.setIgnoreMouseEvents(false); }
 }
 
 // View the screen, from the icon's menu: the picture has to be taken now, while the user's own app is still in
@@ -405,7 +430,7 @@ async function handle(route, req) {
   if (route === "click") {
     const p = toScreen(req);
     const expect = req.expect && typeof req.expect === "object" ? { under: String(req.expect.under || ""), text: String(req.expect.text || "") } : {};
-    const out = fail(await throughIcon(() => jxa({ ...policy, cmd: "click", x: p.x, y: p.y, button: req.button === "right" ? "right" : "left", count: req.count === 2 ? 2 : 1, expect })));
+    const out = fail(await throughIcon(p, () => jxa({ ...policy, cmd: "click", x: p.x, y: p.y, button: req.button === "right" ? "right" : "left", count: req.count === 2 ? 2 : 1, expect })));
     await pause(250);   // lets the app react before the next picture
     return { front_app: out.front.app, element: out.element };
   }
@@ -432,7 +457,7 @@ async function handle(route, req) {
     const dir = String(req.direction || "down");
     const dy = dir === "up" ? amount : dir === "down" ? -amount : 0, dx = dir === "left" ? amount : dir === "right" ? -amount : 0;
     if (!dy && !dx) throw new Refused("scroll up, down, left or right");
-    const out = fail(await throughIcon(() => jxa({ ...policy, cmd: "scroll", x: p.x, y: p.y, dy, dx })));
+    const out = fail(await throughIcon(p, () => jxa({ ...policy, cmd: "scroll", x: p.x, y: p.y, dy, dx })));
     await pause(200);
     return { front_app: out.front.app };
   }

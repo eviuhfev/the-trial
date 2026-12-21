@@ -15,6 +15,7 @@
 //   {cmd: "key", code, flags, name}        one key or shortcut, with real modifier key presses around it
 //   {cmd: "paste", text}                   types text by pasting it (and puts the clipboard back, where macOS lets it)
 //   {cmd: "scroll", x, y, dy, dx}
+//   {cmd: "rest", pids}                    turns the browsers' screen-reader mode back off when a task ends
 // Every action request also carries the policy from screen-control.js: block (apps never acted in, by name and
 // bundle id), blockReturn (apps where Return sends), browsers, risky (the risky-words pattern), card (card numbers)
 // and boonTitle (BOON's tab title right now, to recognise its own tab).
@@ -30,6 +31,11 @@ const CLICK_STATE = 1;                     // kCGMouseEventClickState
 const SCROLL_AXIS1 = 11, SCROLL_AXIS2 = 12; // kCGScrollWheelEventDeltaAxis1/2 (lines)
 const MODS = [[0x100000, 55], [0x40000, 59], [0x80000, 58], [0x20000, 56]];   // cmd, ctrl, option, shift: flag, key code
 const BUTTONS = /^AX(Button|CheckBox|RadioButton|MenuItem|MenuBarItem|Link|PopUpButton|MenuButton|DisclosureTriangle|Cell|Row)$/;
+// Containers: a window's, page's or group's name is the name of everything in it, not of the spot clicked, so it
+// doesn't count ("Checkout" as a page title says nothing about the button under the pointer).
+const CONTAINERS = /^AX(Window|Sheet|Drawer|Popover|Application|WebArea|ScrollArea|SplitGroup|LayoutArea|Group|Unknown)$/;
+// A menu item under one of these runs a workflow, a shortcut or a script.
+const RUNS_THINGS = /^(services|quick actions|서비스|빠른\s*동작)$/i;
 const TEXT_INPUTS = /^AX(TextField|TextArea|ComboBox|SearchField)$/;
 // Boxes where Return only searches or goes to an address: a browser's address bar, a search box, a find bar.
 // Narrow on purpose: "Email address" or "Shipping address" boxes are part of a form Return would submit.
@@ -63,16 +69,15 @@ function appOfPid(pid) {
 function windows() {
   try { return ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1 | 16, 0))) || []; } catch (e) { return []; }
 }
-// The app whose window is on top at (x, y), and that window's title: the first window containing the point is
-// what a click there would land on.
-function appAt(x, y) {
+const within = (w, x, y) => { const b = w.kCGWindowBounds || {}; return x >= b.X && x < b.X + b.Width && y >= b.Y && y < b.Y + b.Height; };
+// By the window list: the first window containing the point. Only a fallback for when the accessibility hit test
+// (hit, below) can't say, because the Dock keeps a see-through window over the whole screen, above every app.
+function appAtList(x, y) {
   for (const w of windows()) {
-    const b = w.kCGWindowBounds || {};
-    if ((w.kCGWindowAlpha ?? 1) <= 0) continue;
-    if (x >= b.X && x < b.X + b.Width && y >= b.Y && y < b.Y + b.Height) {
-      const owner = appOfPid(w.kCGWindowOwnerPID);
-      return { app: owner.app || String(w.kCGWindowOwnerName || ""), bundle: owner.bundle, title: String(w.kCGWindowName || ""), pid: Number(w.kCGWindowOwnerPID) || 0 };
-    }
+    if ((w.kCGWindowAlpha ?? 1) <= 0 || !within(w, x, y)) continue;
+    const owner = appOfPid(w.kCGWindowOwnerPID);
+    if (owner.bundle === DOCK && Number(w.kCGWindowLayer) === 20) continue;
+    return { app: owner.app || String(w.kCGWindowOwnerName || ""), bundle: owner.bundle, title: String(w.kCGWindowName || ""), pid: Number(w.kCGWindowOwnerPID) || 0 };
   }
   return { app: "", bundle: "", title: "", pid: 0 };
 }
@@ -96,9 +101,19 @@ function axString(el, attr) {
 }
 function words(el) {
   const role = axString(el, "AXRole");
+  if (CONTAINERS.test(role)) return { role, subrole: axString(el, "AXSubrole"), own: "" };
   const list = ["AXTitle", "AXDescription", "AXHelp", "AXPlaceholderValue"].map((a) => axString(el, a));
   if (role === "AXStaticText") list.unshift(axString(el, "AXValue"));   // a line of text's words are its value
   return { role, subrole: axString(el, "AXSubrole"), own: [...new Set(list.filter(Boolean))].join(" ").slice(0, 200) };
+}
+// The menus a menu item sits in, innermost first: ["Terminal", "Open With"] for File > Open With > Terminal.
+function menuTrail(el) {
+  const trail = [];
+  for (let p = el, i = 0; p && i < 8; i++, p = axRef(p, "AXParent")) {
+    const w = words(p);
+    if (/^AXMenu(Item|BarItem)$/.test(w.role) && w.own) trail.push(w.own);
+  }
+  return trail;
 }
 // What macOS says a thing is. An icon or a line of text inside a button is pressed with the button, so the
 // button's name (up to three levels up) counts as part of the name: a paper-plane icon inside "Send" is "Send".
@@ -122,9 +137,11 @@ const isTextInput = (el) => !!el && (TEXT_INPUTS.test(el.role) || el.subrole ===
 // Apps built on Electron only build their accessibility tree once asked to (AXManualAccessibility); Chrome and other
 // browsers only for web content once a screen reader is said to be on (AXEnhancedUserInterface). Without this macOS
 // has no names for buttons on web pages, and BOON refuses to click what macOS can't name. The browser keeps it on
-// until it quits (it's what VoiceOver turns on too).
+// until BOON's task ends: screen-control.js turns it back off then ("rest"), for the browsers BOON turned it on in.
+// Returns true when it was just turned on (the caller looks again: Chrome builds its tree after about 2 seconds).
+const WOKE = [];
 function wake(app, req) {
-  if (!app || !app.pid) return;
+  if (!app || !app.pid) return false;
   try {
     const appEl = $.AXUIElementCreateApplication(app.pid);
     $.AXUIElementSetAttributeValue(appEl, $("AXManualAccessibility"), $.NSNumber.numberWithBool(true));
@@ -132,17 +149,37 @@ function wake(app, req) {
       const cur = axRef(appEl, "AXEnhancedUserInterface");
       if (!(cur && ObjC.unwrap(ObjC.castRefToObject(cur)) === true)) {
         $.AXUIElementSetAttributeValue(appEl, $("AXEnhancedUserInterface"), $.NSNumber.numberWithBool(true));
-        pause(500);   // the browser builds its tree
+        WOKE.push(app.pid);
+        pause(2500);
+        return true;
       }
     }
   } catch (e) {}
+  return false;
 }
-function elementAt(x, y) {
+function rawAt(x, y) {
   try {
     const out = Ref();
     if ($.AXUIElementCopyElementAtPosition($.AXUIElementCreateSystemWide(), x, y, out) !== 0) return null;
-    return describe(out[0]);
+    return out[0] || null;
   } catch (e) { return null; }
+}
+function pidOf(raw) {
+  try { const p = Ref(); if (raw && $.AXUIElementGetPid(raw, p) === 0 && Number(p[0]) > 0) return Number(p[0]); } catch (e) {}
+  return 0;
+}
+// What a click at (x, y) lands on: macOS's own accessibility hit test says whose element is there (the window list
+// can't: see appAtList), and the window it sits in gives the title (BOON's tab is told apart by it).
+function hit(x, y, req) {
+  let raw = rawAt(x, y);
+  const pid = pidOf(raw);
+  if (!pid) return { under: appAtList(x, y), raw: null };
+  const under = Object.assign(appOfPid(pid), { pid });
+  if (wake(under, req)) raw = rawAt(x, y) || raw;
+  let title = axString(axRef(raw, "AXWindow"), "AXTitle");
+  if (!title) { const w = windows().find((v) => Number(v.kCGWindowOwnerPID) === pid && within(v, x, y) && v.kCGWindowName); title = w ? String(w.kCGWindowName) : ""; }
+  under.title = title;
+  return { under, raw };
 }
 function focusedElement() { return describe(axRef($.AXUIElementCreateSystemWide(), "AXFocusedUIElement")); }
 // The app that has the keyboard, which isn't always the "front" app: Spotlight, for one, takes the keyboard while
@@ -180,7 +217,7 @@ function inList(a, policy) {
   const bundles = policy.bundles || [];
   return !!((a.app && names.includes(a.app.toLowerCase())) || (a.bundle && bundles.some((b) => a.bundle === b || (b.endsWith(".") && a.bundle.indexOf(b) === 0))));
 }
-const BOON_TAB = "BOON's own tab is in front, so first bring the app to work in to the front (open it, or press cmd+tab)";
+const BOON_TAB = "BOON's own tab is in front: for a website press cmd+t first, for an app open it";
 // BOON's tab: its title says BOON, except while a focus timer (🎯) or a reminder (⏰) is showing in it, or as the
 // page says its title is right now (digits left out, since a timer ticks).
 const plain = (s) => String(s || "").replace(/[\d\s:·.,-]+/g, "").toLowerCase();
@@ -194,12 +231,16 @@ function isBoonWindow(title, req) {
 // BOON itself: Cmd+R reloads it and ends the task).
 function refuseWhere(req, front, where) {
   if (where) {
-    const under = appAt(where.x, where.y);
+    const { under, raw } = hit(where.x, where.y, req);
     if (!under.app && !under.bundle) return "macOS didn't say what's at that spot";
     if (inList(under, req.block)) return `that spot is on ${under.app || under.bundle}, which BOON doesn't touch`;
-    if (inList(under, req.browsers) && isBoonWindow(under.title, req)) return "that spot is on BOON's own tab";
-    wake(under, req);
-    return { under, target: under };
+    if (inList(under, req.browsers)) {
+      // A full-screen browser's tab strip has no title of its own: then go by the browser's front window.
+      const title = under.title || (under.pid ? frontWindow(under.pid).title : "");
+      if (!title) return "macOS didn't say which tab that is, so it could be BOON's own";
+      if (isBoonWindow(title, req)) return "that spot is on BOON's own tab";
+    }
+    return { under, target: under, raw };
   }
   const kb = keyboardApp(front);
   if (!kb.app && !kb.bundle) return "macOS didn't say which app has the keyboard";
@@ -215,19 +256,21 @@ const risky = (req, text) => !!text && !!req.risky && new RegExp(req.risky, "i")
 function keyRisk(req, kb) {
   const name = req.name;
   if (name !== "return" && name !== "enter" && name !== "space") return "";
-  if (Number(req.flags) & MODIFIERS) return "";   // a shortcut like Cmd+Space, from screen-control's allow-list
-  if (kb.pid && !inList(kb, req.browsers) && menuOpen(kb.pid)) return `a menu is open, so ${name} would pick from it; click the menu item instead`;
+  if (Number(req.flags) & MODIFIERS) return "";   // a shortcut, from screen-control's allow-list
+  const enter = name !== "space";
+  const browser = inList(kb, req.browsers);
+  if (enter && inList(kb, req.blockReturn)) return "Return sends the message in this app";
+  if (kb.pid && !browser && menuOpen(kb.pid)) return `a menu is open, so ${name} would pick from it; click the menu item instead`;
   const f = focusedElement();
   if (!f || !f.role) return `macOS can't say what ${name} would press here`;
-  if (BUTTONS.test(f.role) || f.inside) {
+  const box = isTextInput(f);
+  if (!box && (BUTTONS.test(f.role) || f.inside)) {
     if (!f.text) return `${name} would press an unlabelled button`;
     if (risky(req, f.text)) return `${name} would press "${f.text.slice(0, 60)}"`;
-    return "";
+    // In Mac apps Return presses the window's default button, even while another button has the focus.
+    return enter && !browser ? defaultButtonRisk(kb) : "";
   }
-  const box = isTextInput(f);
-  if (name === "space") return box || SPACE_OK.test(f.role) ? "" : `space there (${f.role}) could press something BOON can't check`;
-  const browser = inList(kb, req.browsers);
-  if (inList(kb, req.blockReturn)) return "Return sends the message in this app";
+  if (!enter) return box || SPACE_OK.test(f.role) ? "" : `space there (${f.role}) could press something BOON can't check`;
   if (box) {
     if (f.subrole === "AXSearchField" || SEARCH_BOX.test(f.text)) return "";
     // On a web page, Return in a box can send a message or submit a form, and nothing says which.
@@ -238,10 +281,13 @@ function keyRisk(req, kb) {
   } else if (!RETURN_OK.test(f.role)) {
     return `Return there (${f.role}) could press something BOON can't check`;
   }
-  // Elsewhere Return presses the window's default button, if it has one.
+  return defaultButtonRisk(kb);
+}
+// Elsewhere Return presses the window's default button, if it has one.
+function defaultButtonRisk(kb) {
   const def = frontWindow(kb.pid).defaultButton;
   if (def && !def.text) return "Return would press the window's unlabelled default button";
-  if (def && risky(req, def.text)) return `Return would press "${def.text.slice(0, 60)}"`;
+  if (def && risky(REQ, def.text)) return `Return would press "${def.text.slice(0, 60)}"`;
   return "";
 }
 
@@ -286,8 +332,8 @@ function scroll(req) {
     const ev = $.CGEventCreate($());
     $.CGEventSetType(ev, SCROLL_WHEEL);
     $.CGEventSetLocation(ev, { x, y });
-    $.CGEventSetIntegerValueField(ev, SCROLL_AXIS1, sy);
-    $.CGEventSetIntegerValueField(ev, SCROLL_AXIS2, sx);
+    $.CGEventSetIntegerValueField(ev, SCROLL_AXIS1, sy * 3);   // 3 lines a step, like a mouse wheel notch
+    $.CGEventSetIntegerValueField(ev, SCROLL_AXIS2, sx * 3);
     post(ev);
     pause(15);
   }
@@ -327,10 +373,12 @@ function paste(text) {
   return true;
 }
 
+let REQ = {};
 function dispatch(req) {
+  REQ = req;
   const trusted = !!$.AXIsProcessTrusted();
   const front = frontApp();
-  const out = (o) => Object.assign({ trusted, front: { app: front.app, bundle: front.bundle } }, o);
+  const out = (o) => Object.assign({ trusted, front: { app: front.app, bundle: front.bundle }, woke: WOKE }, o);
   if (req.cmd === "check") {
     const pb = $.NSPasteboard.generalPasteboard;
     let access = null;
@@ -338,10 +386,15 @@ function dispatch(req) {
     return out({ title: front.pid ? frontWindow(front.pid).title : "", menus: windows().filter((w) => Number(w.kCGWindowLayer) === 101).length, clipboardAccess: access });
   }
   if (req.cmd === "info") {
-    const x = Number(req.x), y = Number(req.y);
-    const under = appAt(x, y);
-    wake(under, req);
-    return out({ under: { app: under.app, bundle: under.bundle }, element: elementAt(x, y) });
+    const { under, raw } = hit(Number(req.x), Number(req.y), req);
+    return out({ under: { app: under.app, bundle: under.bundle }, element: describe(raw) });
+  }
+  // The task is over: browsers BOON turned the screen-reader mode on in go back to how they were.
+  if (req.cmd === "rest") {
+    for (const pid of req.pids || []) {
+      try { $.AXUIElementSetAttributeValue($.AXUIElementCreateApplication(Number(pid)), $("AXEnhancedUserInterface"), $.NSNumber.numberWithBool(false)); } catch (e) {}
+    }
+    return out({});
   }
   // Without Accessibility permission macOS drops posted events silently, so say so instead of "done".
   if (!trusted) return out({ refused: "needs_accessibility" });
@@ -350,7 +403,7 @@ function dispatch(req) {
   if (typeof place === "string") return out({ refused: place });
 
   if (req.cmd === "click") {
-    const el = elementAt(where.x, where.y);
+    const el = describe(place.raw);
     // The screen may have changed while the vision model was looking at the picture: same app in front, same app
     // under the point, and (when macOS named it) the same thing there, or no click.
     const ex = req.expect || {};
@@ -364,6 +417,12 @@ function dispatch(req) {
     // Opening a file from Finder (or the desktop) could run a program or script; a Dock icon can open a blocked app.
     if (req.count === 2 && place.under.bundle === FINDER) return out({ refused: "BOON doesn't open files from Finder (one could be a program); tell the user to open it" });
     if (place.under.bundle === DOCK && inList({ app: el.text.split(" · ")[0], bundle: "" }, req.block)) return out({ refused: `BOON doesn't open ${el.text.slice(0, 40)}` });
+    if (/^AXMenu(Item|BarItem)$/.test(el.role)) {
+      const trail = menuTrail(place.raw);
+      if (trail.some((t) => RUNS_THINGS.test(t))) return out({ refused: "items under Services or Quick Actions run workflows and shortcuts" });
+      if (trail.some((t) => inList({ app: t, bundle: "" }, req.block))) return out({ refused: `that would open something in ${trail[0]}` });
+      if (place.under.bundle === FINDER && trail.some((t) => /^(open|열기)/i.test(t))) return out({ refused: "BOON doesn't open files from Finder (one could be a program); tell the user to open it" });
+    }
     click(req);
     return out({ element: el });
   }

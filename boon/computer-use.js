@@ -21,6 +21,8 @@
   const COMMANDS = ["look", "open", "click", "double_click", "right_click", "type", "press", "scroll"];
   const TEXT_INPUT = /^AX(TextField|TextArea|ComboBox|SearchField)$/;
   const GENERIC = /^(button|icon|image|picture|group|link|text|menu|item|window|toolbar|tab|cell|row)$/i;
+  // Things a click presses: only for these does macOS's name alone settle that it's the target.
+  const PRESSABLE = /^AX(Button|CheckBox|RadioButton|MenuItem|MenuBarItem|Link|PopUpButton|MenuButton|DisclosureTriangle|Cell|Row|DockItem)$/;
 
   const SETUP = {
     screen_recording: "BOON needs Screen Recording turned on for its desktop icon first. System Settings just opened at Privacy & Security > " +
@@ -232,11 +234,12 @@
       const refuse = (texts) => {
         if (texts.some((t) => SECRET_BOX.test(t)) || el.subrole === "AXSecureTextField") throw new Error("Won't touch a password or code box. Tell the user to do that step themselves.");
         for (const t of texts) {
-          if (t && risky.test(t)) throw new Error(`Won't ${what} "${t.slice(0, 60)}": it looks like paying, sending, deleting, signing in, sharing or a permission. Tell the user to do that step themselves.`);
+          if (t && risky.test(t)) throw new Error(`Won't ${what} "${t.slice(0, 60)}": it looks like paying, sending, handing in, deleting, signing in, sharing or a permission. Tell the user to do that step themselves.`);
         }
       };
       refuse([target, macName]);   // before the close-up, so a refusal doesn't wait on the model
-      const label = namedInTarget(macName, target) ? macName : await confirmTarget(shot, p, target, macName);
+      const pressable = PRESSABLE.test(el.role) || !!el.inside;
+      const label = pressable && namedInTarget(macName, target) ? macName : await confirmTarget(shot, p, target, macName);
       refuse([label]);
       return { shot, p, name: macName || label, expect: { under: look.under?.bundle || look.under?.app || "", text: macName } };
     }
@@ -318,7 +321,7 @@
         throw new Error(`command must be one of: ${COMMANDS.join(", ")}.`);
       },
     };
-    api.addPrompt(" To work in apps on the user's Mac, use screen. BOON is a Chrome tab, so first bring the app forward with screen open. " +
+    api.addPrompt(" To work in apps on the user's Mac, use screen. BOON is a Chrome tab, so first bring the app forward with screen open (for a website, press cmd+t first). " +
       "It refuses paying, sending, deleting, signing in and passwords: then tell the user to do that step.");
 
     const style = document.createElement("style");
