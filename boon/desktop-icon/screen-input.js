@@ -74,12 +74,13 @@ function windows() {
 }
 const within = (w, x, y) => { const b = w.kCGWindowBounds || {}; return x >= b.X && x < b.X + b.Width && y >= b.Y && y < b.Y + b.Height; };
 // By the window list: the first window containing the point. Only a fallback for when the accessibility hit test
-// (hit, below) can't say, because the Dock keeps a see-through window over the whole screen, above every app.
+// (hit, below) can't say, because the Dock and Notification Center keep see-through windows over the whole screen.
 function appAtList(x, y) {
   for (const w of windows()) {
     if ((w.kCGWindowAlpha ?? 1) <= 0 || !within(w, x, y)) continue;
     const owner = appOfPid(w.kCGWindowOwnerPID);
-    if (owner.bundle === DOCK && Number(w.kCGWindowLayer) === 20) continue;
+    // The Dock's and Notification Center's see-through windows over the whole screen.
+    if ((owner.bundle === DOCK && Number(w.kCGWindowLayer) === 20) || (owner.bundle === "com.apple.notificationcenterui" && Number(w.kCGWindowLayer) === 21)) continue;
     return { app: owner.app || String(w.kCGWindowOwnerName || ""), bundle: owner.bundle, title: String(w.kCGWindowName || ""), pid: Number(w.kCGWindowOwnerPID) || 0 };
   }
   return { app: "", bundle: "", title: "", pid: 0 };

@@ -58,7 +58,8 @@ const BLOCK = {
     "com.apple.universalAccessAuthWarn", "com.apple.loginwindow", "com.apple.ScreenSaver.Engine",
     "com.apple.Spotlight", "com.raycast.", "com.runningwithcrayons.Alfred", "org.python."],
   // System Settings' panes run as their own helper processes, each with its own bundle id.
-  patterns: ["^com\\.apple\\.settings\\.", "^com\\.apple\\.preference\\.", "^com\\.apple\\.systempreferences\\.", "Settings\\.extension$", "^com\\.apple\\.Settings\\."],
+  patterns: ["^com\\.apple\\.settings\\.", "^com\\.apple\\.preferences?\\.", "^com\\.apple\\.systempreferences\\.", "^com\\.apple\\..*[Ss]ettings",
+    "^com\\.apple\\.SystemProfiler\\.", "Settings\\.extension$"],
 };
 // Return sends the message in these.
 const BLOCK_RETURN = {
