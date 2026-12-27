@@ -448,6 +448,11 @@ async function handle(route, req) {
     const out = fail(await jxa({ ...policy, cmd: "find", names: list(req.names), aliases: list(req.aliases) }));
     return { found: Array.isArray(out.found) ? out.found : [], complete: out.complete === true, front_app: out.front.app, risky: RISKY, diag: out.diag };
   }
+  if (route === "outline") {
+    const out = fail(await jxa({ ...policy, cmd: "outline" }));
+    const items = (Array.isArray(out.items) ? out.items : []).slice(0, 60).map((i) => ({ role: String(i.role || "").slice(0, 30), name: String(i.name || "").slice(0, 60), value: String(i.value || "").slice(0, 80) }));
+    return { title: String(out.title || "").slice(0, 120), texts: (Array.isArray(out.texts) ? out.texts : []).map((t) => String(t).slice(0, 120)).slice(0, 40), items, front_app: out.front.app, diag: out.diag };
+  }
   if (route === "read") {
     const out = fail(await jxa({ ...policy, cmd: "read" }));
     return { texts: Array.isArray(out.texts) ? out.texts.map((t) => String(t).slice(0, 120)).slice(0, 40) : [], front_app: out.front.app, diag: out.diag };

@@ -281,6 +281,35 @@ function readWindow(app) {
   }
   return texts;
 }
+// What's on the front window, by macOS's own names: its lines of text, and the buttons and boxes a person could use
+// (a box's typed text too, never a password box's). Lets BOON look at an app without a picture and the vision model,
+// which on a 16 GB Mac means swapping models: over a minute a look.
+function outline(app) {
+  quick();
+  const win = appWindow(app.pid);
+  if (!win) return { title: "", texts: [], items: [], complete: false };
+  const texts = [], items = [], queue = [win], started = Date.now();
+  let total = 0;
+  CUT = false;
+  for (let seen = 0; queue.length && seen < 3000 && Date.now() - started < 4000 && total < 3000; seen++) {
+    const el = queue.shift();
+    const role = axString(el, "AXRole");
+    if (role === "AXSecureTextField" || (role === "AXTextField" && axString(el, "AXSubrole") === "AXSecureTextField")) continue;
+    if (role === "AXStaticText") {
+      const v = bare(axString(el, "AXValue")).replace(/\s+/g, " ").slice(0, 120);
+      if (v && !texts.includes(v) && texts.length < 40) { texts.push(v); total += v.length; }
+    } else if (BUTTONS.test(role) || TEXT_INPUTS.test(role)) {
+      const name = ["AXTitle", "AXDescription", "AXPlaceholderValue"].map((a) => bare(axString(el, a))).find(Boolean) || "";
+      const value = TEXT_INPUTS.test(role) ? bare(axString(el, "AXValue")).replace(/\s+/g, " ").slice(0, 80) : "";
+      if ((name || value) && items.length < 60 && !items.some((i) => i.name === name && i.role === role && i.value === value)) {
+        items.push({ role: role.replace(/^AX/, ""), name: name.replace(/\s+/g, " ").slice(0, 60), value });
+        total += name.length + value.length;
+      }
+    }
+    for (const c of children(el)) queue.push(c);
+  }
+  return { title: axString(win, "AXTitle").slice(0, 120), texts, items, complete: !queue.length && !CUT };
+}
 // The app that has the keyboard, which isn't always the "front" app: Spotlight, for one, takes the keyboard while
 // the app behind it stays in front. Falls back to the front app if macOS won't say.
 function keyboardApp(front) {
@@ -597,6 +626,12 @@ function dispatch(req) {
       for (let i = 0; i < 4 && !shown(); i++) pause(400);
     }
     return out({ onscreen: shown() });
+  }
+  if (req.cmd === "outline") {
+    if (!front.pid || inList(front, req.block)) return out({ texts: [], items: [] });
+    wake(front, req);
+    if (onBoonTab(front, req)) return out({ texts: [], items: [] });
+    return out(outline(front));
   }
   if (req.cmd === "read") {
     if (!front.pid || inList(front, req.block)) return out({ texts: [] });
