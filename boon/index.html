@@ -4093,8 +4093,9 @@ dialog input:focus { border-color: #4a4f8a; }
         }
         if (!calls.length && computerUse && !screenChecked && step < AGENT_MAX_STEPS) {
           // It changed something on the screen and is answering without checking: show it what the window says now.
+          // Its early answer is left out of the history, or it just repeats it whatever the screen says.
           const check = await computerUse.beforeAnswer(m.steps);
-          if (check) { screenChecked = true; rerenderAgent(m); messages.push({ role: "assistant", content }, { role: "user", content: check }); continue; }
+          if (check) { screenChecked = true; rerenderAgent(m); messages.push({ role: "user", content: check }); continue; }
         }
         if (!calls.length) {
           // Small models sometimes finish a sum in their head or claim a reminder they never set.
