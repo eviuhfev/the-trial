@@ -215,7 +215,13 @@ function frameOf(el) {
 }
 let CUT = false;   // a list was longer than BOON reads, so a search through it may have missed something
 function children(el, attr = "AXChildren") {
-  const v = axRef(el, attr);
+  let v = null;
+  try {
+    const ref = Ref(), err = $.AXUIElementCopyAttributeValue(el, $(attr), ref);
+    // No children (-25205 unsupported, -25212 no value) is a leaf; any other error (a timeout) means unknown.
+    if (err !== 0) { if (err !== -25205 && err !== -25212) CUT = true; return []; }
+    v = ref[0];
+  } catch (e) { CUT = true; return []; }
   if (!v) return [];
   try {
     const a = ObjC.castRefToObject(v), count = Number(a.count), n = Math.min(500, count), out = [];
@@ -225,14 +231,16 @@ function children(el, attr = "AXChildren") {
   } catch (e) { return []; }
 }
 // An app that's slow to answer (a browser just woken) makes each question wait; cap it so a walk ends in time.
-function quick(appEl) { try { $.AXUIElementSetMessagingTimeout(appEl, 1.0); } catch (e) {} }
+// On the system-wide element the cap covers every element, not just the one it's set on.
+function quick() { try { $.AXUIElementSetMessagingTimeout($.AXUIElementCreateSystemWide(), 1.0); } catch (e) {} }
 const plainName = (t) => bare(t).toLowerCase().replace(/\s+/g, " ").trim();
 // complete is false when the walk stopped early (too many things, too slow, a list cut short): then "only one
 // thing has that name" can't be trusted, and BOON looks with the vision model instead.
 function find(req, app) {
-  const want = (req.names || []).map(plainName).filter(Boolean);
+  // Calculator's own names for its keys ("multiply" for ×) only count in Calculator, where they can't mean anything else.
+  const want = (req.names || []).concat(app.bundle === "com.apple.calculator" ? req.aliases || [] : []).map(plainName).filter(Boolean);
   const appEl = $.AXUIElementCreateApplication(app.pid);
-  quick(appEl);
+  quick();
   const win = axRef(appEl, "AXFocusedWindow") || axRef(appEl, "AXMainWindow");
   if (!win || !want.length) return { found: [], complete: false };
   const found = [], queue = [win], started = Date.now();
@@ -258,7 +266,7 @@ function find(req, app) {
 // as Calculator's display, without a picture and the vision model.
 function readWindow(app) {
   const appEl = $.AXUIElementCreateApplication(app.pid);
-  quick(appEl);
+  quick();
   const win = axRef(appEl, "AXFocusedWindow") || axRef(appEl, "AXMainWindow");
   if (!win) return [];
   const texts = [], queue = [win], started = Date.now();
@@ -266,7 +274,7 @@ function readWindow(app) {
   for (let seen = 0; queue.length && seen < 2000 && Date.now() - started < 3000; seen++) {
     const el = queue.shift();
     const role = axString(el, "AXRole");
-    if (role === "AXSecureTextField" || axString(el, "AXSubrole") === "AXSecureTextField") continue;
+    if (role === "AXSecureTextField" || (role === "AXTextField" && axString(el, "AXSubrole") === "AXSecureTextField")) continue;
     if (role === "AXStaticText") {
       const v = bare(axString(el, "AXValue")).replace(/\s+/g, " ").slice(0, 120);
       if (v && !texts.includes(v)) { texts.push(v); total += v.length; if (texts.length >= 40 || total > 1500) break; }
@@ -511,15 +519,20 @@ function dispatch(req) {
   // The app BOON just opened: its window has to be on this screen, or a click meant for it lands on whatever is
   // showing (a minimised Calculator leaves Chrome under every spot). Un-minimises and raises it if it can.
   if (req.cmd === "show") {
-    let pid = 0;
-    try { const list = $.NSRunningApplication.runningApplicationsWithBundleIdentifier($(String(req.bundle || ""))); if (Number(list.count)) pid = Number(list.objectAtIndex(0).processIdentifier); } catch (e) {}
-    if (!pid) return out({ onscreen: false });
+    let pid = 0, running = null;
+    try { const list = $.NSRunningApplication.runningApplicationsWithBundleIdentifier($(String(req.bundle || ""))); if (Number(list.count)) { running = list.objectAtIndex(0); pid = Number(running.processIdentifier); } } catch (e) {}
+    if (!pid) return out({ onscreen: false, starting: true });
+    const launched = () => { try { return running.finishedLaunching !== false; } catch (e) { return true; } };
     const shown = () => windows().some((w) => Number(w.kCGWindowOwnerPID) === pid && Number(w.kCGWindowLayer) === 0 && (w.kCGWindowAlpha ?? 1) > 0 && Number((w.kCGWindowBounds || {}).Width) > 40);
-    for (let i = 0; i < 4 && !shown(); i++) pause(400);
+    // A big app opening cold (Word, Photoshop) can take a while: wait while it's still launching, up to ~8 s.
+    const started = Date.now();
+    while (!shown() && Date.now() - started < 8000 && (Date.now() - started < 1600 || !launched())) pause(400);
+    if (!shown() && !launched()) return out({ onscreen: false, starting: true });
     if (!shown()) {
-      const appEl = $.AXUIElementCreateApplication(pid);
-      quick(appEl);
-      for (const w of children(appEl, "AXWindows").slice(0, 10)) {
+      // Its main window was minimised: bring that one back (only that one) and raise it.
+      quick();
+      const w = children($.AXUIElementCreateApplication(pid), "AXWindows")[0];
+      if (w) {
         try {
           const m = axRef(w, "AXMinimized");
           if (m && ObjC.unwrap(ObjC.castRefToObject(m)) === true) $.AXUIElementSetAttributeValue(w, $("AXMinimized"), $.NSNumber.numberWithBool(false));
@@ -550,8 +563,9 @@ function dispatch(req) {
     if (!el || !el.role) return out({ refused: "macOS can't say what's at that spot" });
     // Only in the app in front (its menus included), or the Dock: a click meant for an app whose window isn't
     // showing would land on whatever is (another app, another browser tab).
-    const isFront = (a) => (front.pid && a.pid === front.pid) || (!!front.bundle && a.bundle === front.bundle);
-    if (front.pid && !place.apps.some((a) => isFront(a) || a.bundle === DOCK)) {
+    if (!front.pid) return out({ refused: "macOS didn't say which app is in front" });
+    const isFront = (a) => a.pid === front.pid || (!!front.bundle && a.bundle === front.bundle);
+    if (place.under.bundle !== DOCK && !place.apps.some(isFront)) {
       return out({ refused: `that spot is on ${place.under.app || place.under.bundle}, not ${front.app || "the app in front"}; bring the right app forward with open first` });
     }
     // A button with only an icon (a paper plane, an arrow) is often Send or Pay; with no name to check, no click.

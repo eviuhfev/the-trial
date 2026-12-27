@@ -4175,7 +4175,7 @@ dialog input:focus { border-color: #4a4f8a; }
               : "You haven't made it yet, and you can: call make_image now (or make_3d_model if they asked for 3D)."
             : "";
           // Not after working it out on the screen (in the Calculator app, say): the answer came from there.
-          const onScreen = !!computerUse?.changedScreen(m.steps);
+          const onScreen = !!computerUse?.usedScreen(m.steps);
           const nudge = /\d\s*[÷\/×*+x-]\s*\d[\d,.]*\s*=\s*[$₩€£]?\s*\d/.test(content) && !onScreen
             ? "You wrote arithmetic in your answer. Work it out with the calculator tool instead, then give the final answer."
             : wantsReminder && !triedReminder && !(already && looked(/^list_reminders$/)) && !content.includes("?") && claimsReminder.test(content) && !refused
