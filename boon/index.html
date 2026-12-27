@@ -3668,6 +3668,8 @@ dialog input:focus { border-color: #4a4f8a; }
     taskId: () => agentMsg?.id || "",
     agentModelId: () => agentMsg?.model || "",
     agentIsLocal: () => !!agentModel()?.local,
+    taskText: () => agentTask,
+    steps: () => agentMsg?.steps || [],
     // An answer built from the screen is never sent to a model online later (see runAgent's earlier turns).
     markScreenSeen: () => { if (agentMsg) agentMsg.screenSeen = true; },
   }) : null;
@@ -4067,7 +4069,7 @@ dialog input:focus { border-color: #4a4f8a; }
     const messages = [{ role: "system", content: agentPrompt() }, ...past, { role: "user", content: said }];
     let pastLeft = past.length;
     const started = Date.now();
-    let nudged = false, makeNudges = 0;
+    let nudged = false, makeNudges = 0, screenChecked = false;
     setBusy(true);
     controller = new AbortController();
     try {
@@ -4088,6 +4090,11 @@ dialog input:focus { border-color: #4a4f8a; }
         if (!calls.length && content.includes("{")) {
           const t = callsInText(content);
           if (t.calls.length && !t.rest) { calls = t.calls; content = t.rest; }   // only a reply that is nothing but the call
+        }
+        if (!calls.length && computerUse && !screenChecked) {
+          // It changed something on the screen and is answering without checking: show it what the window says now.
+          const check = await computerUse.beforeAnswer(m.steps);
+          if (check) { screenChecked = true; rerenderAgent(m); messages.push({ role: "assistant", content }, { role: "user", content: check }); continue; }
         }
         if (!calls.length) {
           // Small models sometimes finish a sum in their head or claim a reminder they never set.
@@ -4166,7 +4173,9 @@ dialog input:focus { border-color: #4a4f8a; }
             ? makeNudges ? 'BOON can make pictures. Call the make_image tool now with {"prompt": "<what to draw, in English>"}; don\'t answer in text.'
               : "You haven't made it yet, and you can: call make_image now (or make_3d_model if they asked for 3D)."
             : "";
-          const nudge = /\d\s*[÷\/×*+x-]\s*\d[\d,.]*\s*=\s*[$₩€£]?\s*\d/.test(content)
+          // Not after working it out on the screen (in the Calculator app, say): the answer came from there.
+          const onScreen = m.steps.some((s) => s.type === "tool" && s.status === "done" && computerUse?.tools.includes(s.name));
+          const nudge = /\d\s*[÷\/×*+x-]\s*\d[\d,.]*\s*=\s*[$₩€£]?\s*\d/.test(content) && !onScreen
             ? "You wrote arithmetic in your answer. Work it out with the calculator tool instead, then give the final answer."
             : wantsReminder && !triedReminder && !(already && looked(/^list_reminders$/)) && !content.includes("?") && claimsReminder.test(content) && !refused
               ? `You haven't set the reminder yet. Call ${hasLock() ? "mac_reminder" : "set_reminder"} now with the exact time including minutes.`

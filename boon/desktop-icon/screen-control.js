@@ -448,6 +448,10 @@ async function handle(route, req) {
     const out = fail(await jxa({ ...policy, cmd: "find", names }));
     return { found: Array.isArray(out.found) ? out.found : [], front_app: out.front.app, risky: RISKY };
   }
+  if (route === "read") {
+    const out = fail(await jxa({ ...policy, cmd: "read" }));
+    return { texts: Array.isArray(out.texts) ? out.texts.map((t) => String(t).slice(0, 120)).slice(0, 40) : [], front_app: out.front.app };
+  }
   if (route === "inspect") {
     const p = toScreen(req);
     const out = await clearOf(p, () => jxa({ ...policy, cmd: "info", x: p.x, y: p.y }));

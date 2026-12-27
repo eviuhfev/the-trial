@@ -23,6 +23,8 @@
   const COMMANDS = ["look", "open", "click", "double_click", "right_click", "type", "press", "scroll"];
   // After each action: the agent once answered without checking, with the wrong number on the screen.
   const CHECK = " When every step is done, look at the screen to check the result before you answer.";
+  const ACTIONS = /^(?:click|double_click|right_click|type|press|scroll)$/;
+  const CALC_APP = /\b(?:calculator\s+app|(?:in|on|open|opening|using|with|use)\s+(?:the\s+|my\s+|mac(?:['’]s)?\s+)?calculator)\b/i;
   const TEXT_INPUT = /^AX(TextField|TextArea|ComboBox|SearchField)$/;
   const GENERIC = /^(button|icon|image|picture|group|link|text|menu|item|window|toolbar|tab|cell|row)$/i;
   // Things a click presses: only for these does macOS's name alone settle that it's the target.
@@ -388,8 +390,41 @@
       ".step-shot .shot-mark { position: absolute; border: 2px solid #ff8a3d; border-radius: 4px; box-shadow: 0 0 0 2px rgba(0,0,0,.35); pointer-events: none; }";
     document.head.appendChild(style);
 
+    // "Work out 7 times 8 in Calculator": the agent reaches for BOON's own calculator tool because of the name.
+    // When the user names the Calculator app and the screen hasn't been used yet in the task, send it to the screen.
+    const calc = api.TOOLS.calculator;
+    if (calc && api.taskText) {
+      const plain = calc.run;
+      calc.run = (a, s) => {
+        const asked = String(api.taskText() || "");
+        if (CALC_APP.test(asked) && !/\bcalculator tool\b/i.test(asked) && !(api.steps?.() || []).some((x) => x.type === "tool" && x.name === "screen")) {
+          throw new Error("The user named the Calculator app, so do it there on their screen: screen open Calculator, then click the buttons in order (7, multiply, 8, equals)");
+        }
+        return plain(a, s);
+      };
+    }
+
     return {
       tools: ["screen"],
+      // Before the agent's final answer: if its last screen step changed something and it hasn't looked since,
+      // read the front window's text (macOS, no vision model) and have it answer from that. Returns what to tell
+      // the agent, or "" when there's nothing to check. Once per task (the caller keeps track).
+      async beforeAnswer(steps) {
+        const last = steps.filter((x) => x.type === "tool" && x.name === "screen").pop();
+        if (!last || last.status !== "done" || !ACTIONS.test(String(last.args?.command || last.args?.action || "").toLowerCase().trim())) return "";
+        try { guard(); } catch (e) { return ""; }
+        const step = { type: "tool", name: "screen", args: { command: "check" }, status: "running" };
+        steps.push(step);
+        let r = null;
+        try { r = await call("read", {}, false, true); } catch (e) { if (e.name === "AbortError") throw e; }
+        const texts = (r?.texts || []).join(" | ").slice(0, 600);
+        step.status = "done";
+        step.result = texts ? `${r.front_app || "The front app"}'s window shows: ${texts}` : "Couldn't read the window's text.";
+        return texts
+          ? `Before you answer, check: you haven't looked since your last step. ${r.front_app || "The front app"}'s window now shows this text: "${texts}". ` +
+            "Answer from what it really shows. If it isn't what the user asked for, fix it with screen first."
+          : "Before you answer, check your work: call screen with command look, then answer from what it shows.";
+      },
       // View the screen (the desktop icon's menu): the icon took the picture before BOON came to the front, so the
       // next look uses that one instead of a picture of BOON itself.
       viewNext() { viewPending = true; },

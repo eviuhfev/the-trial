@@ -245,6 +245,26 @@ function find(req, app) {
   }
   return found;
 }
+// The words on the front window (its lines of text, not what's typed in boxes), so BOON can check a result, such
+// as Calculator's display, without a picture and the vision model.
+function readWindow(app) {
+  const appEl = $.AXUIElementCreateApplication(app.pid);
+  const win = axRef(appEl, "AXFocusedWindow") || axRef(appEl, "AXMainWindow");
+  if (!win) return [];
+  const texts = [], queue = [win], started = Date.now();
+  let total = 0;
+  for (let seen = 0; queue.length && seen < 2000 && Date.now() - started < 3000; seen++) {
+    const el = queue.shift();
+    const role = axString(el, "AXRole");
+    if (role === "AXSecureTextField") continue;
+    if (role === "AXStaticText") {
+      const v = bare(axString(el, "AXValue")).replace(/\s+/g, " ").slice(0, 120);
+      if (v && !texts.includes(v)) { texts.push(v); total += v.length; if (texts.length >= 40 || total > 1500) break; }
+    }
+    for (const c of children(el)) queue.push(c);
+  }
+  return texts;
+}
 // The app that has the keyboard, which isn't always the "front" app: Spotlight, for one, takes the keyboard while
 // the app behind it stays in front. Falls back to the front app if macOS won't say.
 function keyboardApp(front) {
@@ -477,6 +497,12 @@ function dispatch(req) {
     wake(front, req);
     if (inList(front, req.browsers) && isBoonWindow(frontWindow(front.pid).title, req)) return out({ found: [] });
     return out({ found: find(req, front) });
+  }
+  if (req.cmd === "read") {
+    if (!front.pid || inList(front, req.block)) return out({ texts: [] });
+    wake(front, req);
+    if (inList(front, req.browsers) && isBoonWindow(frontWindow(front.pid).title, req)) return out({ texts: [] });
+    return out({ texts: readWindow(front) });
   }
   const where = req.cmd === "click" || req.cmd === "scroll" ? { x: Number(req.x), y: Number(req.y) } : null;
   const place = refuseWhere(req, front, where);
