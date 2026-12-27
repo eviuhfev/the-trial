@@ -27,7 +27,7 @@
   // The Calculator app by name ("in Calculator", "the Calculator app", "open calculator"), not BOON's own calculator
   // ("use the calculator to find 15%"), a calculator to build, or a website.
   const CALC_APP = /\bcalculator\s+app\b|\bopen(?:ing)?\s+(?:up\s+)?(?:the\s+|my\s+|mac(?:['’]s)?\s+)?calculator\b|\b(?:in|on)\s+(?:the\s+|my\s+)?calculator\b|계산기\s*(?:앱|에서|열)/i;
-  const CALC_NOT = /\b(?:build|make|create|code|write|design|program)\s+(?:me\s+|us\s+)?(?:an?\s+|my\s+|the\s+|your\s+)?(?:\w+\s+)?calculator\b|calculator\.\w|\bcalculator tool\b/i;
+  const CALC_NOT = /\b(?:build|make|create|code|write|design|program)\s+(?:me\s+|us\s+)?(?:an?\s+|my\s+|the\s+|your\s+)?(?:[\w-]+\s+){0,3}calculator\b|calculator\.\w|\bcalculator tool\b/i;
   const TEXT_INPUT = /^AX(TextField|TextArea|ComboBox|SearchField)$/;
   const GENERIC = /^(button|icon|image|picture|group|link|text|menu|item|window|toolbar|tab|cell|row)$/i;
   // Things a click presses: only for these does macOS's name alone settle that it's the target.

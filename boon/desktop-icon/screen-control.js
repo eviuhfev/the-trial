@@ -446,11 +446,11 @@ async function handle(route, req) {
   if (route === "find") {
     const list = (v) => (Array.isArray(v) ? v : []).map((n) => String(n).slice(0, 60)).filter(Boolean).slice(0, 8);
     const out = fail(await jxa({ ...policy, cmd: "find", names: list(req.names), aliases: list(req.aliases) }));
-    return { found: Array.isArray(out.found) ? out.found : [], complete: out.complete === true, front_app: out.front.app, risky: RISKY };
+    return { found: Array.isArray(out.found) ? out.found : [], complete: out.complete === true, front_app: out.front.app, risky: RISKY, diag: out.diag };
   }
   if (route === "read") {
     const out = fail(await jxa({ ...policy, cmd: "read" }));
-    return { texts: Array.isArray(out.texts) ? out.texts.map((t) => String(t).slice(0, 120)).slice(0, 40) : [], front_app: out.front.app };
+    return { texts: Array.isArray(out.texts) ? out.texts.map((t) => String(t).slice(0, 120)).slice(0, 40) : [], front_app: out.front.app, diag: out.diag };
   }
   if (route === "inspect") {
     const p = toScreen(req);
@@ -496,6 +496,7 @@ async function handle(route, req) {
     await pause(1500);   // lets it come to the front
     const shown = fail(await jxa({ ...policy, cmd: "show", bundle }));
     if (shown.starting) return { opened: app, front_app: shown.front.app, starting: true };
+    if (shown.gone) throw new Refused(`${app} didn't start; tell the user to open it themselves`);
     if (!shown.onscreen) throw new Refused(`${app} is open, but its window isn't on this screen (it may be minimised or on another desktop); tell the user to bring ${app}'s window up, then ask again`);
     return { opened: app, front_app: shown.front.app };
   }

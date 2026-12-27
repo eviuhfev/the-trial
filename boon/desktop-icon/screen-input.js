@@ -239,10 +239,9 @@ const plainName = (t) => bare(t).toLowerCase().replace(/\s+/g, " ").trim();
 function find(req, app) {
   // Calculator's own names for its keys ("multiply" for ×) only count in Calculator, where they can't mean anything else.
   const want = (req.names || []).concat(app.bundle === "com.apple.calculator" ? req.aliases || [] : []).map(plainName).filter(Boolean);
-  const appEl = $.AXUIElementCreateApplication(app.pid);
   quick();
-  const win = axRef(appEl, "AXFocusedWindow") || axRef(appEl, "AXMainWindow");
-  if (!win || !want.length) return { found: [], complete: false };
+  const win = want.length ? appWindow(app.pid) : null;
+  if (!win) return { found: [], complete: false };
   const found = [], queue = [win], started = Date.now();
   CUT = false;
   for (let seen = 0; queue.length && seen < 3000 && Date.now() - started < 4000; seen++) {
@@ -265,9 +264,8 @@ function find(req, app) {
 // The words on the front window (its lines of text, not what's typed in boxes), so BOON can check a result, such
 // as Calculator's display, without a picture and the vision model.
 function readWindow(app) {
-  const appEl = $.AXUIElementCreateApplication(app.pid);
   quick();
-  const win = axRef(appEl, "AXFocusedWindow") || axRef(appEl, "AXMainWindow");
+  const win = appWindow(app.pid);
   if (!win) return [];
   const texts = [], queue = [win], started = Date.now();
   let total = 0;
@@ -296,8 +294,53 @@ function keyboardApp(front) {
   } catch (e) {}
   return front;
 }
+// An app's window as macOS's accessibility sees it. Seen live: on the app's own element (AXUIElementCreateApplication)
+// AXFocusedWindow and AXMainWindow came back empty for Calculator, while hit tests in the same window worked. So it
+// also tries the app's window list, the system's focused app, and a hit test in the middle of the app's on-screen
+// window. What failed is kept in AXDIAG and reported, so the next run on the Mac shows why.
+const AXDIAG = {};
+function axCode(el, attr) { try { return $.AXUIElementCopyAttributeValue(el, $(attr), Ref()); } catch (e) { return "throw"; } }
+function upTo(el, role) {
+  for (let p = el, i = 0; p && i < 40; i++, p = axRef(p, "AXParent")) if (axString(p, "AXRole") === role) return p;
+  return null;
+}
+function appWindow(pid) {
+  const tries = [];
+  let appEl = null;
+  try { appEl = $.AXUIElementCreateApplication(pid); } catch (e) { tries.push("create:throw"); }
+  if (appEl) {
+    for (const attr of ["AXFocusedWindow", "AXMainWindow"]) {
+      const w = axRef(appEl, attr);
+      if (w) return w;
+      tries.push(`${attr}:${axCode(appEl, attr)}`);
+    }
+    const ws = children(appEl, "AXWindows");
+    if (ws.length) return ws[0];
+    tries.push(`AXWindows:${axCode(appEl, "AXWindows")}`);
+  }
+  const fa = axRef($.AXUIElementCreateSystemWide(), "AXFocusedApplication");
+  if (fa && pidOf(fa) === pid) {
+    const w = axRef(fa, "AXFocusedWindow") || axRef(fa, "AXMainWindow");
+    if (w) return w;
+    tries.push(`focusedApp:${axCode(fa, "AXFocusedWindow")}`);
+  } else tries.push(`focusedApp:${fa ? "pid " + pidOf(fa) : "none"}`);
+  const lw = windows().find((v) => Number(v.kCGWindowOwnerPID) === pid && Number(v.kCGWindowLayer) === 0 && Number((v.kCGWindowBounds || {}).Width) > 40);
+  if (lw) {
+    const b = lw.kCGWindowBounds, raw = rawAt(b.X + b.Width / 2, b.Y + b.Height / 2);
+    if (raw && pidOf(raw) === pid) {
+      const w = axRef(raw, "AXWindow") || upTo(raw, "AXWindow");
+      if (w) return w;
+      tries.push("hit:no window");
+    } else tries.push(`hit:${raw ? "pid " + pidOf(raw) : "none"}`);
+  } else tries.push("list:no window");
+  AXDIAG.window = tries.join(" ");
+  return null;
+}
+// A browser whose front tab macOS can't name could be showing BOON itself: treated as BOON's tab.
+const onBoonTab = (app, req) => inList(app, req.browsers) && (() => { const t = frontWindow(app.pid).title; return !t || isBoonWindow(t, req); })();
+
 function frontWindow(pid) {
-  const win = axRef($.AXUIElementCreateApplication(pid), "AXFocusedWindow");
+  const win = appWindow(pid);
   if (!win) return { title: "", defaultButton: null };
   return { title: axString(win, "AXTitle"), defaultButton: describe(axRef(win, "AXDefaultButton")) };
 }
@@ -356,7 +399,7 @@ function refuseWhere(req, front, where) {
   const kb = keyboardApp(front);
   if (!kb.app && !kb.bundle) return "macOS didn't say which app has the keyboard";
   if (inList(kb, req.block)) return `BOON doesn't act in ${kb.app || kb.bundle}`;
-  if (!req.allowOnBoon && inList(kb, req.browsers) && kb.pid && isBoonWindow(frontWindow(kb.pid).title, req)) return BOON_TAB;
+  if (!req.allowOnBoon && kb.pid && onBoonTab(kb, req)) return BOON_TAB;
   wake(kb, req);
   return { under: null, target: kb };
 }
@@ -489,7 +532,7 @@ function dispatch(req) {
   REQ = req;
   const trusted = !!$.AXIsProcessTrusted();
   const front = frontApp();
-  const out = (o) => Object.assign({ trusted, front: { app: front.app, bundle: front.bundle }, woke: WOKE }, o);
+  const out = (o) => Object.assign({ trusted, front: { app: front.app, bundle: front.bundle }, woke: WOKE }, Object.keys(AXDIAG).length ? { diag: AXDIAG } : {}, o);
   if (req.cmd === "check") {
     const pb = $.NSPasteboard.generalPasteboard;
     let access = null;
@@ -513,19 +556,20 @@ function dispatch(req) {
     // Only in the app in front, and never in one BOON stays out of or on BOON's own tab.
     if (!front.pid || inList(front, req.block)) return out({ found: [] });
     wake(front, req);
-    if (inList(front, req.browsers) && isBoonWindow(frontWindow(front.pid).title, req)) return out({ found: [] });
+    if (onBoonTab(front, req)) return out({ found: [] });
     return out(find(req, front));
   }
   // The app BOON just opened: its window has to be on this screen, or a click meant for it lands on whatever is
   // showing (a minimised Calculator leaves Chrome under every spot). Un-minimises and raises it if it can.
   if (req.cmd === "show") {
     let pid = 0, running = null;
-    try { const list = $.NSRunningApplication.runningApplicationsWithBundleIdentifier($(String(req.bundle || ""))); if (Number(list.count)) { running = list.objectAtIndex(0); pid = Number(running.processIdentifier); } } catch (e) {}
-    if (!pid) return out({ onscreen: false, starting: true });
+    const look = () => { try { const list = $.NSRunningApplication.runningApplicationsWithBundleIdentifier($(String(req.bundle || ""))); if (Number(list.count)) { running = list.objectAtIndex(0); pid = Number(running.processIdentifier); } } catch (e) {} };
+    // A big app opening cold (Word, Photoshop) can take a while: wait while it's still launching, up to ~8 s in all.
+    const started = Date.now();
+    for (look(); !pid && Date.now() - started < 8000; look()) pause(400);
+    if (!pid) return out({ onscreen: false, gone: true });
     const launched = () => { try { return running.finishedLaunching !== false; } catch (e) { return true; } };
     const shown = () => windows().some((w) => Number(w.kCGWindowOwnerPID) === pid && Number(w.kCGWindowLayer) === 0 && (w.kCGWindowAlpha ?? 1) > 0 && Number((w.kCGWindowBounds || {}).Width) > 40);
-    // A big app opening cold (Word, Photoshop) can take a while: wait while it's still launching, up to ~8 s.
-    const started = Date.now();
     while (!shown() && Date.now() - started < 8000 && (Date.now() - started < 1600 || !launched())) pause(400);
     if (!shown() && !launched()) return out({ onscreen: false, starting: true });
     if (!shown()) {
@@ -546,7 +590,7 @@ function dispatch(req) {
   if (req.cmd === "read") {
     if (!front.pid || inList(front, req.block)) return out({ texts: [] });
     wake(front, req);
-    if (inList(front, req.browsers) && isBoonWindow(frontWindow(front.pid).title, req)) return out({ texts: [] });
+    if (onBoonTab(front, req)) return out({ texts: [] });
     return out({ texts: readWindow(front) });
   }
   const where = req.cmd === "click" || req.cmd === "scroll" ? { x: Number(req.x), y: Number(req.y) } : null;
