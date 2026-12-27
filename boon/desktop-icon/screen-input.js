@@ -330,8 +330,19 @@ function appWindow(pid) {
     if (raw && pidOf(raw) === pid) {
       const w = axRef(raw, "AXWindow") || upTo(raw, "AXWindow");
       if (w) return w;
-      tries.push("hit:no window");
-    } else tries.push(`hit:${raw ? "pid " + pidOf(raw) : "none"}`);
+      tries.push(`AXWindow:${axCode(raw, "AXWindow")}`);
+      // A SwiftUI app (Calculator) can give no window element at all: then the highest thing under the app, which
+      // holds the whole window's contents, is where the search starts.
+      let top = raw;
+      for (let i = 0; i < 40; i++) {
+        const up = axRef(top, "AXParent");
+        if (!up || axString(up, "AXRole") === "AXApplication") break;
+        top = up;
+      }
+      AXDIAG.window = tries.concat([`root:${axString(top, "AXRole") || "?"}`]).join(" ");
+      return top;
+    }
+    tries.push(`hit:${raw ? "pid " + pidOf(raw) : "none"}`);
   } else tries.push("list:no window");
   AXDIAG.window = tries.join(" ");
   return null;
