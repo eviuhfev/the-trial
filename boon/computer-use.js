@@ -321,7 +321,11 @@
         throw new Error(`command must be one of: ${COMMANDS.join(", ")}.`);
       },
     };
+    // The middle sentence was picked by replaying BOON's real first request to qwen3:8b on the Mac (2026-12-27): without
+    // it, "work out 7 times 8 by clicking in Calculator" went to the calculator tool every time; with it, to screen.
     api.addPrompt(" To work in apps on the user's Mac, use screen. BOON is a Chrome tab, so first bring the app forward with screen open (for a website, press cmd+t first). " +
+      "When the user names a Mac app (Calculator, Notes, Safari...) or asks you to click, type, scroll or look at something on their screen, do it in that app with screen, " +
+      "step by step, even if another tool (calculator, save_note, mac_note) could get the answer: they asked to watch it done on screen. " +
       "It refuses paying, sending, deleting, signing in and passwords: then tell the user to do that step.");
 
     const style = document.createElement("style");
