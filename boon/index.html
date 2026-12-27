@@ -4091,7 +4091,7 @@ dialog input:focus { border-color: #4a4f8a; }
           const t = callsInText(content);
           if (t.calls.length && !t.rest) { calls = t.calls; content = t.rest; }   // only a reply that is nothing but the call
         }
-        if (!calls.length && computerUse && !screenChecked) {
+        if (!calls.length && computerUse && !screenChecked && step < AGENT_MAX_STEPS) {
           // It changed something on the screen and is answering without checking: show it what the window says now.
           const check = await computerUse.beforeAnswer(m.steps);
           if (check) { screenChecked = true; rerenderAgent(m); messages.push({ role: "assistant", content }, { role: "user", content: check }); continue; }
@@ -4174,7 +4174,7 @@ dialog input:focus { border-color: #4a4f8a; }
               : "You haven't made it yet, and you can: call make_image now (or make_3d_model if they asked for 3D)."
             : "";
           // Not after working it out on the screen (in the Calculator app, say): the answer came from there.
-          const onScreen = m.steps.some((s) => s.type === "tool" && s.status === "done" && computerUse?.tools.includes(s.name));
+          const onScreen = !!computerUse?.changedScreen(m.steps);
           const nudge = /\d\s*[÷\/×*+x-]\s*\d[\d,.]*\s*=\s*[$₩€£]?\s*\d/.test(content) && !onScreen
             ? "You wrote arithmetic in your answer. Work it out with the calculator tool instead, then give the final answer."
             : wantsReminder && !triedReminder && !(already && looked(/^list_reminders$/)) && !content.includes("?") && claimsReminder.test(content) && !refused

@@ -213,22 +213,30 @@ function frameOf(el) {
   const f = { x: Number(p[1]), y: Number(p[2]), w: Number(z[1]), h: Number(z[2]) };
   return [f.x, f.y, f.w, f.h].every(Number.isFinite) && f.w > 0 && f.h > 0 ? f : null;
 }
-function children(el) {
-  const v = axRef(el, "AXChildren");
+let CUT = false;   // a list was longer than BOON reads, so a search through it may have missed something
+function children(el, attr = "AXChildren") {
+  const v = axRef(el, attr);
   if (!v) return [];
   try {
-    const a = ObjC.castRefToObject(v), n = Math.min(500, Number(a.count)), out = [];
+    const a = ObjC.castRefToObject(v), count = Number(a.count), n = Math.min(500, count), out = [];
+    if (count > n) CUT = true;
     for (let i = 0; i < n; i++) out.push(a.objectAtIndex(i));
     return out;
   } catch (e) { return []; }
 }
+// An app that's slow to answer (a browser just woken) makes each question wait; cap it so a walk ends in time.
+function quick(appEl) { try { $.AXUIElementSetMessagingTimeout(appEl, 1.0); } catch (e) {} }
 const plainName = (t) => bare(t).toLowerCase().replace(/\s+/g, " ").trim();
+// complete is false when the walk stopped early (too many things, too slow, a list cut short): then "only one
+// thing has that name" can't be trusted, and BOON looks with the vision model instead.
 function find(req, app) {
   const want = (req.names || []).map(plainName).filter(Boolean);
   const appEl = $.AXUIElementCreateApplication(app.pid);
+  quick(appEl);
   const win = axRef(appEl, "AXFocusedWindow") || axRef(appEl, "AXMainWindow");
-  if (!win || !want.length) return [];
+  if (!win || !want.length) return { found: [], complete: false };
   const found = [], queue = [win], started = Date.now();
+  CUT = false;
   for (let seen = 0; queue.length && seen < 3000 && Date.now() - started < 4000; seen++) {
     const el = queue.shift();
     const role = axString(el, "AXRole");
@@ -237,18 +245,20 @@ function find(req, app) {
       const hit = parts.find((t) => want.includes(plainName(t)));
       if (hit) {
         const f = frameOf(el);
-        if (f) found.push({ role, name: hit, x: Math.round(f.x + f.w / 2), y: Math.round(f.y + f.h / 2), pressable: BUTTONS.test(role) });
-        if (found.length >= 10) break;
+        const x = f && Math.round(f.x + f.w / 2), y = f && Math.round(f.y + f.h / 2);
+        if (f && !found.some((o) => o.x === x && o.y === y && o.role === role)) found.push({ role, name: hit, x, y, pressable: BUTTONS.test(role) });
+        if (found.length >= 10) return { found, complete: false };
       }
     }
     for (const c of children(el)) queue.push(c);
   }
-  return found;
+  return { found, complete: !queue.length && !CUT };
 }
 // The words on the front window (its lines of text, not what's typed in boxes), so BOON can check a result, such
 // as Calculator's display, without a picture and the vision model.
 function readWindow(app) {
   const appEl = $.AXUIElementCreateApplication(app.pid);
+  quick(appEl);
   const win = axRef(appEl, "AXFocusedWindow") || axRef(appEl, "AXMainWindow");
   if (!win) return [];
   const texts = [], queue = [win], started = Date.now();
@@ -256,7 +266,7 @@ function readWindow(app) {
   for (let seen = 0; queue.length && seen < 2000 && Date.now() - started < 3000; seen++) {
     const el = queue.shift();
     const role = axString(el, "AXRole");
-    if (role === "AXSecureTextField") continue;
+    if (role === "AXSecureTextField" || axString(el, "AXSubrole") === "AXSecureTextField") continue;
     if (role === "AXStaticText") {
       const v = bare(axString(el, "AXValue")).replace(/\s+/g, " ").slice(0, 120);
       if (v && !texts.includes(v)) { texts.push(v); total += v.length; if (texts.length >= 40 || total > 1500) break; }
@@ -333,7 +343,7 @@ function refuseWhere(req, front, where) {
       if (isBoonWindow(title, req)) return "that spot is on BOON's own tab";
     }
     const under = ax.app || ax.bundle ? ax : list;
-    return { under, target: under, raw };
+    return { under, target: under, raw, apps: both };
   }
   const kb = keyboardApp(front);
   if (!kb.app && !kb.bundle) return "macOS didn't say which app has the keyboard";
@@ -496,7 +506,29 @@ function dispatch(req) {
     if (!front.pid || inList(front, req.block)) return out({ found: [] });
     wake(front, req);
     if (inList(front, req.browsers) && isBoonWindow(frontWindow(front.pid).title, req)) return out({ found: [] });
-    return out({ found: find(req, front) });
+    return out(find(req, front));
+  }
+  // The app BOON just opened: its window has to be on this screen, or a click meant for it lands on whatever is
+  // showing (a minimised Calculator leaves Chrome under every spot). Un-minimises and raises it if it can.
+  if (req.cmd === "show") {
+    let pid = 0;
+    try { const list = $.NSRunningApplication.runningApplicationsWithBundleIdentifier($(String(req.bundle || ""))); if (Number(list.count)) pid = Number(list.objectAtIndex(0).processIdentifier); } catch (e) {}
+    if (!pid) return out({ onscreen: false });
+    const shown = () => windows().some((w) => Number(w.kCGWindowOwnerPID) === pid && Number(w.kCGWindowLayer) === 0 && (w.kCGWindowAlpha ?? 1) > 0 && Number((w.kCGWindowBounds || {}).Width) > 40);
+    for (let i = 0; i < 4 && !shown(); i++) pause(400);
+    if (!shown()) {
+      const appEl = $.AXUIElementCreateApplication(pid);
+      quick(appEl);
+      for (const w of children(appEl, "AXWindows").slice(0, 10)) {
+        try {
+          const m = axRef(w, "AXMinimized");
+          if (m && ObjC.unwrap(ObjC.castRefToObject(m)) === true) $.AXUIElementSetAttributeValue(w, $("AXMinimized"), $.NSNumber.numberWithBool(false));
+          $.AXUIElementPerformAction(w, $("AXRaise"));
+        } catch (e) {}
+      }
+      for (let i = 0; i < 4 && !shown(); i++) pause(400);
+    }
+    return out({ onscreen: shown() });
   }
   if (req.cmd === "read") {
     if (!front.pid || inList(front, req.block)) return out({ texts: [] });
@@ -516,6 +548,12 @@ function dispatch(req) {
     if (ex.under && ex.under !== place.under.bundle && ex.under !== place.under.app) return out({ refused: "something else is at that spot now; look again" });
     if (ex.text && (!el || el.text !== ex.text)) return out({ refused: "what's at that spot changed since BOON looked; look again" });
     if (!el || !el.role) return out({ refused: "macOS can't say what's at that spot" });
+    // Only in the app in front (its menus included), or the Dock: a click meant for an app whose window isn't
+    // showing would land on whatever is (another app, another browser tab).
+    const isFront = (a) => (front.pid && a.pid === front.pid) || (!!front.bundle && a.bundle === front.bundle);
+    if (front.pid && !place.apps.some((a) => isFront(a) || a.bundle === DOCK)) {
+      return out({ refused: `that spot is on ${place.under.app || place.under.bundle}, not ${front.app || "the app in front"}; bring the right app forward with open first` });
+    }
     // A button with only an icon (a paper plane, an arrow) is often Send or Pay; with no name to check, no click.
     if (!el.text && !isTextInput(el)) return out({ refused: "macOS has no name for what's at that spot, so BOON can't check it's safe" });
     if (isPasswordBox(el)) return out({ refused: "that's a password box" });

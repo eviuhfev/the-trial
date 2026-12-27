@@ -366,7 +366,7 @@ async function openApp(raw) {
   // Uninstallers, cleaners and installers change the Mac itself.
   if (new RegExp(RISKY, "i").test(app) || /uninstall|remov|clean|install/i.test(`${app} ${bundle}`)) throw new Refused(`BOON doesn't open ${app}`);
   await run("open", ["-a", appPath]);
-  return app;
+  return { app, bundle };
 }
 
 async function shotWithApp(req) {
@@ -446,7 +446,7 @@ async function handle(route, req) {
   if (route === "find") {
     const names = (Array.isArray(req.names) ? req.names : []).map((n) => String(n).slice(0, 60)).filter(Boolean).slice(0, 8);
     const out = fail(await jxa({ ...policy, cmd: "find", names }));
-    return { found: Array.isArray(out.found) ? out.found : [], front_app: out.front.app, risky: RISKY };
+    return { found: Array.isArray(out.found) ? out.found : [], complete: out.complete === true, front_app: out.front.app, risky: RISKY };
   }
   if (route === "read") {
     const out = fail(await jxa({ ...policy, cmd: "read" }));
@@ -492,10 +492,11 @@ async function handle(route, req) {
     return { front_app: out.front.app };
   }
   if (route === "open") {
-    const app = await openApp(req.app);
+    const { app, bundle } = await openApp(req.app);
     await pause(1500);   // lets it come to the front
-    const { front } = await jxa({ cmd: "check" }).catch(() => ({ front: { app: "" } }));
-    return { opened: app, front_app: front.app };
+    const shown = fail(await jxa({ ...policy, cmd: "show", bundle }));
+    if (!shown.onscreen) throw new Refused(`${app} is open, but its window isn't on this screen (it may be minimised or on another desktop); tell the user to bring ${app}'s window up, then ask again`);
+    return { opened: app, front_app: shown.front.app };
   }
   throw new Refused("no such action");
 }
