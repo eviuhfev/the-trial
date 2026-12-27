@@ -5,8 +5,10 @@
 // filling in TOOLS, so the tool is part of the one fixed tool list the local model caches. It's one tool with a
 // command, not five, because every tool's description is re-read on every task and room on the Mac is tight.
 //
-// How a click works: the screen picture goes to the vision model on this Mac (qwen2.5vl), which says where the
-// described thing is. macOS then names what's at that point; nothing it can't name is clicked (an icon-only button
+// How a click works: first BOON asks macOS where something with that name is in the front window ("the 7 button"
+// → the button macOS calls "7"): fast and exact, and it needs no vision model (on a 16 GB Mac, switching models costs
+// over a minute a step). If nothing, or more than one thing, has the name, the screen picture goes to the vision
+// model on this Mac (qwen2.5vl), which says where the described thing is. macOS then names what's at that point; nothing it can't name is clicked (an icon-only button
 // is often Send or Pay). Unless that name is plainly the thing asked for, a close-up of the spot, outlined, goes back
 // to the model with macOS's name, to say whether it's really the thing asked for (the first answer alone also "finds"
 // things that aren't there). The agent's description, the model's reading and macOS's name must all pass the
@@ -19,6 +21,8 @@
   const SECRET_BOX = /pass(word|code)|\bpin\b|security code|\bcvv\b|\bcvc\b|card number|one[- ]time code|2fa|verification code|비밀번호|인증\s*번호|암호/i;
   const SHOTS_KEPT = 12;   // thumbnails shown in the steps (memory only, never saved with the chat)
   const COMMANDS = ["look", "open", "click", "double_click", "right_click", "type", "press", "scroll"];
+  // After each action: the agent once answered without checking, with the wrong number on the screen.
+  const CHECK = " When every step is done, look at the screen to check the result before you answer.";
   const TEXT_INPUT = /^AX(TextField|TextArea|ComboBox|SearchField)$/;
   const GENERIC = /^(button|icon|image|picture|group|link|text|menu|item|window|toolbar|tab|cell|row)$/i;
   // Things a click presses: only for these does macOS's name alone settle that it's the target.
@@ -74,7 +78,8 @@
       });
     }
 
-    async function call(route, body, retried = false) {
+    // soft: a refusal or failure comes back as null instead of an error (for optional lookups like "find").
+    async function call(route, body, retried = false, soft = false) {
       checkStop();
       const task = api.taskId();
       let res;
@@ -86,15 +91,16 @@
         // Once per visit: if it's running but its port is stuck, restarting it again and again wouldn't help.
         if (!retried && !iconStarted && api.hasLock()) {
           iconStarted = true;
-          try { await api.macAction("open_icon", {}); await sleep(4000); return call(route, body, true); } catch (e2) { if (e2.name === "AbortError") throw e2; }
+          try { await api.macAction("open_icon", {}); await sleep(4000); return call(route, body, true, soft); } catch (e2) { if (e2.name === "AbortError") throw e2; }
         }
         throw new Error("BOON's desktop icon isn't running, and it's what lets BOON see and use the screen. Tell the user to click \"Desktop icon\" in BOON's sidebar, then ask again.");
       }
       const j = await res.json().catch(() => ({ ok: false, error: "the desktop icon sent back something unreadable" }));
       if (j.ok) { startBeat(task); return j; }
       if (j.kind === "stopped") { stopBeat(); api.stopTask(); throw stopped(); }
-      if (j.kind === "setup" && j.error === "restarting" && !retried) { await sleep(4500); return call(route, body, true); }
+      if (j.kind === "setup" && j.error === "restarting" && !retried) { await sleep(4500); return call(route, body, true, soft); }
       if (j.kind === "setup") throw new Error(SETUP[j.error] || "BOON's desktop icon needs a permission first. Tell the user to check System Settings > Privacy & Security.");
+      if (soft) return null;
       if (j.kind === "refused") throw new Error(`Refused: ${j.error}. If that's a step the task needs, tell the user to do it themselves.`);
       throw new Error(j.error || "Couldn't do that on the screen.");
     }
@@ -218,30 +224,73 @@
       });
     }
 
-    // Finds `target`, makes sure it's really there and safe, and returns where to click with what to expect there.
-    async function findSafe(s, target, what) {
-      const shot = await picture();
-      const p = await locate(shot, target);
-      keepShot(s, shot, p.box);
-      const look = await call("inspect", { x: p.x, y: p.y, image_w: shot.image_w, image_h: shot.image_h, display_id: shot.display_id });
-      const el = look.element || {};
+    // The names a target might go by in macOS: "the 7 button" → "7", "the multiply button" → "multiply",
+    // 'click "New Note"' → "New Note", plus Calculator's names for its symbols.
+    const SYMBOLS = { "×": "multiply", times: "multiply", "*": "multiply", "÷": "divide", "divided by": "divide", "+": "add", plus: "add",
+      "−": "subtract", minus: "subtract", "=": "equals", equal: "equals", "equal sign": "equals", "equals sign": "equals", "%": "percent", ".": "decimal" };
+    function namesFor(target) {
+      const out = new Set();
+      const quoted = /["“'‘]([^"”'’]{1,60})["”'’]/.exec(target);
+      if (quoted) out.add(quoted[1].trim());
+      const t = target.toLowerCase().replace(/["“”‘’]/g, "").trim().replace(/^(?:the|a|an)\s+/, "");
+      for (const v of [t, t.replace(/\s+(?:in|on|at|from|of)\s+(?:the\s+)?.*$/, "")]) {
+        out.add(v);
+        out.add(v.replace(/\s*\b(?:button|icon|key|link|box|field|text\s*field|tab|menu\s*item|item|option|check\s*box|checkbox|sign|symbol)\b\s*/g, " ").replace(/\s+/g, " ").trim());
+      }
+      for (const v of [...out]) if (SYMBOLS[v]) out.add(SYMBOLS[v]);
+      return [...out].filter((v) => v && v.length <= 60).slice(0, 8);
+    }
+    let riskyPattern = "";
+    const riskyRe = () => new RegExp(riskyPattern || "\\b(?:pay|buy|send|delete|sign[\\s-]?in|log[\\s-]?in|password)\\b", "i");
+
+    // The safety checks on what macOS says is at the spot, shared by both ways of finding it.
+    function checkSpot(target, el, what, extra = []) {
       const macName = el.text || "";
       if (!el.role) throw new Error(`macOS can't say what's at "${target}", so BOON won't ${what} it. Tell the user to do that step.`);
       if (!macName && !TEXT_INPUT.test(el.role) && el.subrole !== "AXSearchField") {
         throw new Error(`"${target}" has no name BOON can check (an icon-only button is often Send or Pay), so BOON won't ${what} it. Tell the user to do that step.`);
       }
-      const risky = new RegExp(shot.risky || "\\b(?:pay|buy|send|delete|sign[\\s-]?in|log[\\s-]?in|password)\\b", "i");
-      const refuse = (texts) => {
-        if (texts.some((t) => SECRET_BOX.test(t)) || el.subrole === "AXSecureTextField") throw new Error("Won't touch a password or code box. Tell the user to do that step themselves.");
-        for (const t of texts) {
-          if (t && risky.test(t)) throw new Error(`Won't ${what} "${t.slice(0, 60)}": it looks like paying, sending, handing in, deleting, signing in, sharing or a permission. Tell the user to do that step themselves.`);
+      const texts = [target, macName, ...extra];
+      if (texts.some((t) => SECRET_BOX.test(t)) || el.subrole === "AXSecureTextField") throw new Error("Won't touch a password or code box. Tell the user to do that step themselves.");
+      const risky = riskyRe();
+      for (const t of texts) {
+        if (t && risky.test(t)) throw new Error(`Won't ${what} "${t.slice(0, 60)}": it looks like paying, sending, handing in, deleting, signing in, sharing or a permission. Tell the user to do that step themselves.`);
+      }
+    }
+
+    // Finds `target`, makes sure it's really there and safe, and returns where to click with what to expect there.
+    // First by name, through macOS (fast, exact, no vision model); then, if nothing or more than one thing has that
+    // name, by the vision model on a picture of the screen.
+    async function findSafe(s, target, what) {
+      const byName = await call("find", { names: namesFor(target) }, false, true);
+      if (byName) {
+        if (byName.risky) riskyPattern = byName.risky;
+        const found = byName.found || [];
+        const press = found.filter((f) => f.pressable);
+        const pick = press.length === 1 ? press[0] : found.length === 1 ? found[0] : null;
+        if (pick) {
+          const look = await call("inspect", { x: pick.x, y: pick.y, points: true }, false, true);
+          const el = look?.element || {};
+          // Only if the same named thing is really what's on top at that spot (not hidden behind something).
+          const norm = (t) => ` ${String(t).toLowerCase().replace(/\s+/g, " ").trim()} `;
+          if (el.text && el.text.split(" · ").some((n) => norm(n).includes(norm(pick.name)))) {
+            checkSpot(target, el, what);
+            return { where: { x: pick.x, y: pick.y, points: true }, el, name: el.text, expect: { under: look.under?.bundle || look.under?.app || "", text: el.text } };
+          }
         }
-      };
-      refuse([target, macName]);   // before the close-up, so a refusal doesn't wait on the model
+      }
+      const shot = await picture();
+      if (shot.risky) riskyPattern = shot.risky;
+      const p = await locate(shot, target);
+      keepShot(s, shot, p.box);
+      const look = await call("inspect", { x: p.x, y: p.y, image_w: shot.image_w, image_h: shot.image_h, display_id: shot.display_id });
+      const el = look.element || {};
+      const macName = el.text || "";
+      checkSpot(target, el, what);   // before the close-up, so a refusal doesn't wait on the model
       const pressable = PRESSABLE.test(el.role) || !!el.inside;
       const label = pressable && namedInTarget(macName, target) ? macName : await confirmTarget(shot, p, target, macName);
-      refuse([label]);
-      return { shot, p, name: macName || label, expect: { under: look.under?.bundle || look.under?.app || "", text: macName } };
+      checkSpot(target, el, what, [label]);
+      return { where: at(shot, p), el, name: macName || label, expect: { under: look.under?.bundle || look.under?.app || "", text: macName } };
     }
     const at = (shot, p) => ({ x: p.x, y: p.y, image_w: shot.image_w, image_h: shot.image_h, display_id: shot.display_id });
 
@@ -288,24 +337,28 @@
         }
         if (command === "click" || command === "double_click" || command === "right_click") {
           if (!target) throw new Error("Say what to click in target.");
-          const { shot, p, name, expect } = await findSafe(s, target, "click");
-          const res = await call("click", { ...at(shot, p), expect, button: command === "right_click" ? "right" : "left", count: command === "double_click" ? 2 : 1 });
-          return `Clicked "${(name || target).slice(0, 80)}"${res.front_app ? ` (${res.front_app} is in front)` : ""}.`;
+          const { where, name, expect } = await findSafe(s, target, "click");
+          const res = await call("click", { ...where, expect, button: command === "right_click" ? "right" : "left", count: command === "double_click" ? 2 : 1 });
+          return `Clicked "${(name || target).slice(0, 80)}"${res.front_app ? ` (${res.front_app} is in front)` : ""}.${CHECK}`;
         }
         if (command === "type") {
           const text = String(a.text ?? "");
           if (!text.trim()) throw new Error("Put what to type in text.");
           if (target) {
-            const { shot, p, expect } = await findSafe(s, target, "type into");
-            await call("click", { ...at(shot, p), expect, button: "left", count: 1 });
+            const { where, el, name, expect } = await findSafe(s, target, "type into");
+            await call("click", { ...where, expect, button: "left", count: 1 });
+            // A button isn't a box: typing "7" after clicking the 7 button would put in 77. Click only.
+            if ((PRESSABLE.test(el.role) || el.inside) && !TEXT_INPUT.test(el.role)) {
+              return `"${(name || target).slice(0, 60)}" is a button, so BOON clicked it once and typed nothing. Use click for buttons; type only into a text box.${CHECK}`;
+            }
           }
           const res = await call("type", { text });
           return `Typed ${text.length} characters${target ? ` into "${target}"` : ""}${res.front_app ? ` in ${res.front_app}` : ""}.` +
-            (res.clipboard_restored ? "" : " (The typed text is now on the user's clipboard.)");
+            (res.clipboard_restored ? "" : " (The typed text is now on the user's clipboard.)") + CHECK;
         }
         if (command === "press") {
           const res = await call("key", { keys: String(a.keys || a.text || "") });
-          return `Pressed ${res.pressed}${res.front_app ? ` (${res.front_app} is in front)` : ""}.`;
+          return `Pressed ${res.pressed}${res.front_app ? ` (${res.front_app} is in front)` : ""}.${CHECK}`;
         }
         if (command === "scroll") {
           let where = {};
@@ -326,6 +379,7 @@
     api.addPrompt(" To work in apps on the user's Mac, use screen. BOON is a Chrome tab, so first bring the app forward with screen open (for a website, press cmd+t first). " +
       "When the user names a Mac app (Calculator, Notes, Safari...) or asks you to click, type, scroll or look at something on their screen, do it in that app with screen, " +
       "step by step, even if another tool (calculator, save_note, mac_note) could get the answer: they asked to watch it done on screen. " +
+      "Click buttons one at a time in the order a person would (for 7 times 8: 7, multiply, 8, equals); type is only for text boxes. " +
       "It refuses paying, sending, deleting, signing in and passwords: then tell the user to do that step.");
 
     const style = document.createElement("style");

@@ -11,6 +11,7 @@
 // Requests (x/y are global screen points, the space Electron's screen module uses):
 //   {cmd: "check"}                         trust, the front app and its window title
 //   {cmd: "info", x, y}                    what is under a point, for the page's safety check; does nothing
+//   {cmd: "find", names}                   where things with one of these names are in the front window; does nothing
 //   {cmd: "click", x, y, button, count, expect}
 //   {cmd: "key", code, flags, name}        one key or shortcut, with real modifier key presses around it
 //   {cmd: "paste", text}                   types text by pasting it (and puts the clipboard back, where macOS lets it)
@@ -197,6 +198,53 @@ function hit(x, y, req) {
   return { under, raw };
 }
 function focusedElement() { return describe(axRef($.AXUIElementCreateSystemWide(), "AXFocusedUIElement")); }
+
+// ----- finding things by the name macOS gives them -----
+// Most Mac apps name every button ("7", "Multiply", "New Note"), so a target can often be found without the vision
+// model: much faster (no model swap on a 16 GB Mac) and exact. The page still checks what's at the spot before
+// clicking, and falls back to the vision model when nothing, or more than one thing, has the name.
+// Positions and sizes come from the AXValue's own description ("x:640.0 y:416.0", "w:60.0 h:40.0"), which avoids
+// passing C structs through the JavaScript bridge.
+function desc(v) { try { return v ? str(ObjC.castRefToObject(v).description) : ""; } catch (e) { return ""; } }
+function frameOf(el) {
+  const p = /x:\s*(-?[\d.]+)\s+y:\s*(-?[\d.]+)/.exec(desc(axRef(el, "AXPosition")));
+  const z = /w:\s*([\d.]+)\s+h:\s*([\d.]+)/.exec(desc(axRef(el, "AXSize")));
+  if (!p || !z) return null;
+  const f = { x: Number(p[1]), y: Number(p[2]), w: Number(z[1]), h: Number(z[2]) };
+  return [f.x, f.y, f.w, f.h].every(Number.isFinite) && f.w > 0 && f.h > 0 ? f : null;
+}
+function children(el) {
+  const v = axRef(el, "AXChildren");
+  if (!v) return [];
+  try {
+    const a = ObjC.castRefToObject(v), n = Math.min(500, Number(a.count)), out = [];
+    for (let i = 0; i < n; i++) out.push(a.objectAtIndex(i));
+    return out;
+  } catch (e) { return []; }
+}
+const plainName = (t) => bare(t).toLowerCase().replace(/\s+/g, " ").trim();
+function find(req, app) {
+  const want = (req.names || []).map(plainName).filter(Boolean);
+  const appEl = $.AXUIElementCreateApplication(app.pid);
+  const win = axRef(appEl, "AXFocusedWindow") || axRef(appEl, "AXMainWindow");
+  if (!win || !want.length) return [];
+  const found = [], queue = [win], started = Date.now();
+  for (let seen = 0; queue.length && seen < 3000 && Date.now() - started < 4000; seen++) {
+    const el = queue.shift();
+    const role = axString(el, "AXRole");
+    if (BUTTONS.test(role) || TEXT_INPUTS.test(role) || role === "AXStaticText") {
+      const parts = ["AXTitle", "AXDescription", "AXPlaceholderValue"].concat(role === "AXStaticText" ? ["AXValue"] : []).map((a) => axString(el, a)).filter(Boolean);
+      const hit = parts.find((t) => want.includes(plainName(t)));
+      if (hit) {
+        const f = frameOf(el);
+        if (f) found.push({ role, name: hit, x: Math.round(f.x + f.w / 2), y: Math.round(f.y + f.h / 2), pressable: BUTTONS.test(role) });
+        if (found.length >= 10) break;
+      }
+    }
+    for (const c of children(el)) queue.push(c);
+  }
+  return found;
+}
 // The app that has the keyboard, which isn't always the "front" app: Spotlight, for one, takes the keyboard while
 // the app behind it stays in front. Falls back to the front app if macOS won't say.
 function keyboardApp(front) {
@@ -423,6 +471,13 @@ function dispatch(req) {
   }
   // Without Accessibility permission macOS drops posted events silently, so say so instead of "done".
   if (!trusted) return out({ refused: "needs_accessibility" });
+  if (req.cmd === "find") {
+    // Only in the app in front, and never in one BOON stays out of or on BOON's own tab.
+    if (!front.pid || inList(front, req.block)) return out({ found: [] });
+    wake(front, req);
+    if (inList(front, req.browsers) && isBoonWindow(frontWindow(front.pid).title, req)) return out({ found: [] });
+    return out({ found: find(req, front) });
+  }
   const where = req.cmd === "click" || req.cmd === "scroll" ? { x: Number(req.x), y: Number(req.y) } : null;
   const place = refuseWhere(req, front, where);
   if (typeof place === "string") return out({ refused: place });

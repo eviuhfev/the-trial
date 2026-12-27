@@ -292,6 +292,14 @@ async function capture(req) {
 
 // Turns a point in a picture's pixels into a global screen point, and checks it is on that display.
 function toScreen(req) {
+  // Already in screen points: where macOS said a named thing is (the "find" route).
+  if (req.points) {
+    const x = Number(req.x), y = Number(req.y);
+    if (![x, y].every(Number.isFinite)) throw new Refused("missing the point to act on");
+    const b = screen.getDisplayNearestPoint({ x, y }).bounds;
+    if (x < b.x || y < b.y || x >= b.x + b.width || y >= b.y + b.height) throw new Refused("that point is off the screen");
+    return { x: Math.round(x), y: Math.round(y) };
+  }
   const d = displayFor(req);
   const iw = Number(req.image_w), ih = Number(req.image_h), ix = Number(req.x), iy = Number(req.y);
   if (![iw, ih, ix, iy].every(Number.isFinite) || iw <= 0 || ih <= 0) throw new Refused("missing the point to act on");
@@ -435,6 +443,11 @@ async function handle(route, req) {
     return out;
   };
 
+  if (route === "find") {
+    const names = (Array.isArray(req.names) ? req.names : []).map((n) => String(n).slice(0, 60)).filter(Boolean).slice(0, 8);
+    const out = fail(await jxa({ ...policy, cmd: "find", names }));
+    return { found: Array.isArray(out.found) ? out.found : [], front_app: out.front.app, risky: RISKY };
+  }
   if (route === "inspect") {
     const p = toScreen(req);
     const out = await clearOf(p, () => jxa({ ...policy, cmd: "info", x: p.x, y: p.y }));
