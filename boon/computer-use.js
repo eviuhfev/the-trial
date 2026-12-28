@@ -57,10 +57,11 @@
     let viewPending = false;   // the next look uses the picture the icon took when View the screen was tapped
     // The app this task opened. Another app can take the front right after (seen live: a full-screen game took it
     // back within a second), and then a look or a name search would read that app as if it were this one.
-    let working = { task: "", app: "" };
+    // Both names it goes by: the .app's name and macOS's name for the running app ("Code" / "Visual Studio Code").
+    let working = { task: "", app: "", names: [] };
     function stillInFront(front) {
       if (!front || working.task !== api.taskId() || !working.app) return;
-      if (front.toLowerCase() !== working.app.toLowerCase()) {
+      if (!working.names.includes(front.toLowerCase())) {
         throw new Error(`${working.app} isn't in front any more (${front} is). Bring it back with screen open ${working.app}, or tell the user something else took the screen.`);
       }
     }
@@ -388,7 +389,7 @@
           const app = target || String(a.app || a.text || "").trim();
           if (!app) throw new Error("Put the app's name in target.");
           const res = await call("open", { app });
-          working = { task: api.taskId(), app: res.opened || "" };
+          working = { task: api.taskId(), app: res.opened || "", names: [res.opened, res.front_app].filter(Boolean).map((n) => n.toLowerCase()) };
           if (res.starting) return `${res.opened} is still starting up. Wait a moment, then look at the screen.`;
           return `Opened ${res.opened}${res.front_app ? ` (${res.front_app} is in front)` : ""}. Look at the screen next.`;
         }
