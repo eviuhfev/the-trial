@@ -110,9 +110,12 @@ const RISKY = "\\b(?:submit|pay(?:ment)?s?|buy|purchase|check[\\s-]?out|place\\s
   "(?:re)?tweet|repost|unsend|order\\s*(?:[$₩€£¥]\\s*\\d?|\\d[\\d.,]*)|deactivate|close\\s*(?:my\\s*|your\\s*)?account|clear\\s*(?:all|history|data|browsing|cache|cookies)|" +
   "don['’]?t\\s*save|move\\s*to\\s*(?:the\\s*)?(?:bin|trash)|leave\\s*(?:the\\s*)?(?:group|chat|meeting|call|team|server|channel|class)|end\\s*(?:the\\s*)?(?:call|meeting)|" +
   // Calls, going live, joining, replacing files, quitting.
-  "(?:audio\\s*|video\\s*|start\\s*(?:a\\s*)?)?call|dial|facetime|join|go\\s*live|replace|quit)\\b|" +
+  "(?:audio\\s*|video\\s*|start\\s*(?:a\\s*)?)?call|dial|facetime|join|go\\s*live|replace|quit|" +
+  // Screen Time's limit screen: asking for or taking more time is the user's (or their family's) call, never BOON's.
+  "ask\\s*for\\s*(?:more\\s*)?time|ignore\\s*(?:the\\s*)?limit|one\\s*more\\s*minute|remind\\s*me\\s*in\\s*\\d+\\s*min\\w*|screen\\s*time)\\b|" +
   "결제|구매|주문|구독|보내기|전송|송금|이체|삭제|제거|로그인|로그아웃|회원\\s*가입|가입하기|비밀번호|동의|허용|설치|공유|게시|업로드|답장|탈퇴|해지|" +
-  "확인|휴지통|비우기|신청|예약|제출|등록|댓글|나가기|발행|올리기|작성\\s*완료|승인|충전|후원|통화|전화|참여|송출";
+  "확인|휴지통|비우기|신청|예약|제출|등록|댓글|나가기|발행|올리기|작성\\s*완료|승인|충전|후원|통화|전화|참여|송출|" +
+  "시간\\s*더|제한\\s*무시|1\\s*분\\s*더|스크린\\s*타임";
 const POLICY = { block: BLOCK, blockReturn: BLOCK_RETURN, browsers: BROWSERS, risky: RISKY, card: CARD_NUMBER };
 
 let opts = { getIconWindow: () => null, onBusyStart: null };

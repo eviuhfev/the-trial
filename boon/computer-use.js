@@ -24,6 +24,8 @@
   // After each action: the agent once answered without checking, with the wrong number on the screen.
   const CHECK = " When every step is done, look at the screen to check the result before you answer.";
   const ACTIONS = /^(?:click|double_click|right_click|type|press|scroll)$/;
+  // Screen Time's "You've reached your limit" screen over an app: BOON never gets around it.
+  const LIMIT = /you['’]ve reached your limit|reached (?:the|your) (?:time )?limit|^time limit$|사용\s*시간\s*제한|시간\s*제한에\s*도달|한도에\s*도달/i;
   // Questions a list of names can't answer: what something looks like, or a picture's contents.
   const LOOKS = /\b(?:colou?rs?|looks?\s+like|pictures?|photos?|images?|icons?|draw\w*|layout|where\s+(?:on|is)|position|chart|graph|map|video|shape|font|style)\b/i;
   // A look by macOS's names, written for the agent: the window's words, then what it can click or type into.
@@ -287,6 +289,8 @@
       const aliases = [];
       const byName = await call("find", { names: namesFor(target, aliases), aliases }, false, true);
       if (byName?.risky) riskyPattern = byName.risky;
+      // A target that's risky by its own description is refused before any looking.
+      if (riskyRe().test(target)) throw new Error(`Won't ${what} "${target.slice(0, 60)}": it looks like paying, sending, handing in, deleting, signing in, sharing or a permission. Tell the user to do that step themselves.`);
       if (byName?.complete) {
         const found = byName.found || [];
         const press = found.filter((f) => f.pressable), boxes = found.filter((f) => TEXT_INPUT.test(f.role));
@@ -358,6 +362,9 @@
           // too little, the question is about how things look, or View the screen took a picture to look at.
           if (!viewPending && !LOOKS.test(q)) {
             const o = await call("outline", {}, false, true);
+            if (o?.texts?.some((t) => LIMIT.test(t))) {
+              throw new Error(`${o.front_app || "That app"} is blocked by a Screen Time limit. BOON doesn't get around Screen Time (no "Ask For More Time" or "Ignore Limit"): tell the user the limit was reached, and stop.`);
+            }
             if (o && o.items?.length >= 3 && o.texts?.length) return outlineText(o);
           }
           const shot = await picture();
