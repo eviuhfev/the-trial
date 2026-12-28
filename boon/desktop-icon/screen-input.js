@@ -93,16 +93,21 @@ function menuOpen(pid) {
 }
 
 // ----- the accessibility tree: what macOS itself says a thing is -----
+// The value comes back through a CFTypeRef* out-parameter as a bare Ref, which the bridge refuses when it's passed
+// back in as an element ("Ref has incompatible type"): found live, it had silently emptied every window title, parent
+// and child read. So it's cast to an object here, once, and callers use it as it is.
+let AXERR = 0;   // the last read's error code (or "throw"), for the diagnostics
 function axRef(el, attr) {
   try {
     const out = Ref();
-    if ($.AXUIElementCopyAttributeValue(el, $(attr), out) !== 0) return null;
-    return out[0] || null;
-  } catch (e) { return null; }
+    AXERR = $.AXUIElementCopyAttributeValue(el, $(attr), out);
+    if (AXERR !== 0 || !out[0]) return null;
+    return ObjC.castRefToObject(out[0]);
+  } catch (e) { AXERR = "throw"; return null; }
 }
 function axString(el, attr) {
   const v = axRef(el, attr);
-  return v ? str(ObjC.castRefToObject(v)) : "";
+  return v ? str(v) : "";
 }
 function words(el) {
   const role = axString(el, "AXRole");
@@ -155,7 +160,7 @@ function wake(app, req) {
     $.AXUIElementSetAttributeValue(appEl, $("AXManualAccessibility"), $.NSNumber.numberWithBool(true));
     if (inList(app, req.browsers)) {
       const cur = axRef(appEl, "AXEnhancedUserInterface");
-      if (!(cur && ObjC.unwrap(ObjC.castRefToObject(cur)) === true)) {
+      if (!(cur && ObjC.unwrap(cur) === true)) {
         $.AXUIElementSetAttributeValue(appEl, $("AXEnhancedUserInterface"), $.NSNumber.numberWithBool(true));
         WOKE.push(app.pid);
         pause(2500);
@@ -205,7 +210,7 @@ function focusedElement() { return describe(axRef($.AXUIElementCreateSystemWide(
 // clicking, and falls back to the vision model when nothing, or more than one thing, has the name.
 // Positions and sizes come from the AXValue's own description ("x:640.0 y:416.0", "w:60.0 h:40.0"), which avoids
 // passing C structs through the JavaScript bridge.
-function desc(v) { try { return v ? str(ObjC.castRefToObject(v).description) : ""; } catch (e) { return ""; } }
+function desc(v) { try { return v ? str(v.description) : ""; } catch (e) { return ""; } }
 function frameOf(el) {
   const p = /x:\s*(-?[\d.]+)\s+y:\s*(-?[\d.]+)/.exec(desc(axRef(el, "AXPosition")));
   const z = /w:\s*([\d.]+)\s+h:\s*([\d.]+)/.exec(desc(axRef(el, "AXSize")));
@@ -328,12 +333,13 @@ function keyboardApp(front) {
 // also tries the app's window list, the system's focused app, and a hit test in the middle of the app's on-screen
 // window. What failed is kept in AXDIAG and reported, so the next run on the Mac shows why.
 const AXDIAG = {};
-function axCode(el, attr) { try { return $.AXUIElementCopyAttributeValue(el, $(attr), Ref()); } catch (e) { return "throw"; } }
+
 function upTo(el, role) {
   for (let p = el, i = 0; p && i < 40; i++, p = axRef(p, "AXParent")) if (axString(p, "AXRole") === role) return p;
   return null;
 }
 function appWindow(pid) {
+  quick();
   const tries = [];
   let appEl = null;
   try { appEl = $.AXUIElementCreateApplication(pid); } catch (e) { tries.push("create:throw"); }
@@ -341,25 +347,27 @@ function appWindow(pid) {
     for (const attr of ["AXFocusedWindow", "AXMainWindow"]) {
       const w = axRef(appEl, attr);
       if (w) return w;
-      tries.push(`${attr}:${axCode(appEl, attr)}`);
+      tries.push(`${attr}:${AXERR}`);
     }
     const ws = children(appEl, "AXWindows");
     if (ws.length) return ws[0];
-    tries.push(`AXWindows:${axCode(appEl, "AXWindows")}`);
+    tries.push("AXWindows:none");
   }
   const fa = axRef($.AXUIElementCreateSystemWide(), "AXFocusedApplication");
   if (fa && pidOf(fa) === pid) {
     const w = axRef(fa, "AXFocusedWindow") || axRef(fa, "AXMainWindow");
     if (w) return w;
-    tries.push(`focusedApp:${axCode(fa, "AXFocusedWindow")}`);
+    tries.push(`focusedApp:${AXERR}`);
   } else tries.push(`focusedApp:${fa ? "pid " + pidOf(fa) : "none"}`);
   const lw = windows().find((v) => Number(v.kCGWindowOwnerPID) === pid && Number(v.kCGWindowLayer) === 0 && Number((v.kCGWindowBounds || {}).Width) > 40);
   if (lw) {
     const b = lw.kCGWindowBounds, raw = rawAt(b.X + b.Width / 2, b.Y + b.Height / 2);
     if (raw && pidOf(raw) === pid) {
-      const w = axRef(raw, "AXWindow") || upTo(raw, "AXWindow");
+      const w = axRef(raw, "AXWindow");
       if (w) return w;
-      tries.push(`AXWindow:${axCode(raw, "AXWindow")}`);
+      tries.push(`AXWindow:${AXERR}`);
+      const up = upTo(raw, "AXWindow");
+      if (up) return up;
       // A SwiftUI app (Calculator) can give no window element at all: then the highest thing under the app, which
       // holds the whole window's contents, is where the search starts.
       let top = raw;
@@ -594,9 +602,9 @@ function dispatch(req) {
   if (!trusted) return out({ refused: "needs_accessibility" });
   if (req.cmd === "find") {
     // Only in the app in front, and never in one BOON stays out of or on BOON's own tab.
-    if (!front.pid || inList(front, req.block)) return out({ found: [] });
+    if (!front.pid || inList(front, req.block)) return out({ found: [], skipped: front.pid ? "blocked app" : "no front app" });
     wake(front, req);
-    if (onBoonTab(front, req)) return out({ found: [] });
+    if (onBoonTab(front, req)) return out({ found: [], skipped: "BOON's tab (or a tab macOS can't name)" });
     return out(find(req, front));
   }
   // The app BOON just opened: its window has to be on this screen, or a click meant for it lands on whatever is
@@ -619,7 +627,7 @@ function dispatch(req) {
       if (w) {
         try {
           const m = axRef(w, "AXMinimized");
-          if (m && ObjC.unwrap(ObjC.castRefToObject(m)) === true) $.AXUIElementSetAttributeValue(w, $("AXMinimized"), $.NSNumber.numberWithBool(false));
+          if (m && ObjC.unwrap(m) === true) $.AXUIElementSetAttributeValue(w, $("AXMinimized"), $.NSNumber.numberWithBool(false));
           $.AXUIElementPerformAction(w, $("AXRaise"));
         } catch (e) {}
       }
@@ -628,15 +636,15 @@ function dispatch(req) {
     return out({ onscreen: shown() });
   }
   if (req.cmd === "outline") {
-    if (!front.pid || inList(front, req.block)) return out({ texts: [], items: [] });
+    if (!front.pid || inList(front, req.block)) return out({ texts: [], items: [], skipped: front.pid ? "blocked app" : "no front app" });
     wake(front, req);
-    if (onBoonTab(front, req)) return out({ texts: [], items: [] });
+    if (onBoonTab(front, req)) return out({ texts: [], items: [], skipped: "BOON's tab (or a tab macOS can't name)" });
     return out(outline(front));
   }
   if (req.cmd === "read") {
-    if (!front.pid || inList(front, req.block)) return out({ texts: [] });
+    if (!front.pid || inList(front, req.block)) return out({ texts: [], skipped: front.pid ? "blocked app" : "no front app" });
     wake(front, req);
-    if (onBoonTab(front, req)) return out({ texts: [] });
+    if (onBoonTab(front, req)) return out({ texts: [], skipped: "BOON's tab (or a tab macOS can't name)" });
     return out({ texts: readWindow(front) });
   }
   const where = req.cmd === "click" || req.cmd === "scroll" ? { x: Number(req.x), y: Number(req.y) } : null;

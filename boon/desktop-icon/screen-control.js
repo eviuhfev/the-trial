@@ -446,16 +446,16 @@ async function handle(route, req) {
   if (route === "find") {
     const list = (v) => (Array.isArray(v) ? v : []).map((n) => String(n).slice(0, 60)).filter(Boolean).slice(0, 8);
     const out = fail(await jxa({ ...policy, cmd: "find", names: list(req.names), aliases: list(req.aliases) }));
-    return { found: Array.isArray(out.found) ? out.found : [], complete: out.complete === true, front_app: out.front.app, risky: RISKY, diag: out.diag };
+    return { found: Array.isArray(out.found) ? out.found : [], complete: out.complete === true, front_app: out.front.app, risky: RISKY, diag: out.diag, skipped: out.skipped };
   }
   if (route === "outline") {
     const out = fail(await jxa({ ...policy, cmd: "outline" }));
     const items = (Array.isArray(out.items) ? out.items : []).slice(0, 60).map((i) => ({ role: String(i.role || "").slice(0, 30), name: String(i.name || "").slice(0, 60), value: String(i.value || "").slice(0, 80) }));
-    return { title: String(out.title || "").slice(0, 120), texts: (Array.isArray(out.texts) ? out.texts : []).map((t) => String(t).slice(0, 120)).slice(0, 40), items, front_app: out.front.app, diag: out.diag };
+    return { title: String(out.title || "").slice(0, 120), texts: (Array.isArray(out.texts) ? out.texts : []).map((t) => String(t).slice(0, 120)).slice(0, 40), items, front_app: out.front.app, diag: out.diag, skipped: out.skipped };
   }
   if (route === "read") {
     const out = fail(await jxa({ ...policy, cmd: "read" }));
-    return { texts: Array.isArray(out.texts) ? out.texts.map((t) => String(t).slice(0, 120)).slice(0, 40) : [], front_app: out.front.app, diag: out.diag };
+    return { texts: Array.isArray(out.texts) ? out.texts.map((t) => String(t).slice(0, 120)).slice(0, 40) : [], front_app: out.front.app, diag: out.diag, skipped: out.skipped };
   }
   if (route === "inspect") {
     const p = toScreen(req);
