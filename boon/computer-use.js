@@ -55,6 +55,15 @@
   window.boonComputerUse = function (api) {
     const shots = new Map();
     let viewPending = false;   // the next look uses the picture the icon took when View the screen was tapped
+    // The app this task opened. Another app can take the front right after (seen live: a full-screen game took it
+    // back within a second), and then a look or a name search would read that app as if it were this one.
+    let working = { task: "", app: "" };
+    function stillInFront(front) {
+      if (!front || working.task !== api.taskId() || !working.app) return;
+      if (front.toLowerCase() !== working.app.toLowerCase()) {
+        throw new Error(`${working.app} isn't in front any more (${front} is). Bring it back with screen open ${working.app}, or tell the user something else took the screen.`);
+      }
+    }
     let beatTask = "", stopTicks = null;
     let iconStarted = false;   // the icon is started (or restarted) for a missing connection once per visit, no more
 
@@ -289,6 +298,7 @@
       const aliases = [];
       const byName = await call("find", { names: namesFor(target, aliases), aliases }, false, true);
       if (byName?.risky) riskyPattern = byName.risky;
+      stillInFront(byName?.front_app);
       // A target that's risky by its own description is refused before any looking.
       if (riskyRe().test(target)) throw new Error(`Won't ${what} "${target.slice(0, 60)}": it looks like paying, sending, handing in, deleting, signing in, sharing or a permission. Tell the user to do that step themselves.`);
       if (byName?.complete) {
@@ -362,6 +372,7 @@
           // too little, the question is about how things look, or View the screen took a picture to look at.
           if (!viewPending && !LOOKS.test(q)) {
             const o = await call("outline", {}, false, true);
+            stillInFront(o?.front_app);
             if (o?.texts?.some((t) => LIMIT.test(t))) {
               throw new Error(`${o.front_app || "That app"} is blocked by a Screen Time limit. BOON doesn't get around Screen Time (no "Ask For More Time" or "Ignore Limit"): tell the user the limit was reached, and stop.`);
             }
@@ -377,6 +388,7 @@
           const app = target || String(a.app || a.text || "").trim();
           if (!app) throw new Error("Put the app's name in target.");
           const res = await call("open", { app });
+          working = { task: api.taskId(), app: res.opened || "" };
           if (res.starting) return `${res.opened} is still starting up. Wait a moment, then look at the screen.`;
           return `Opened ${res.opened}${res.front_app ? ` (${res.front_app} is in front)` : ""}. Look at the screen next.`;
         }
