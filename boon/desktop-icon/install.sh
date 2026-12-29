@@ -31,7 +31,7 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 mkdir -p "$app"
-for f in main.js preload.js icon.html open-boon.js package.json package-lock.json; do
+for f in main.js preload.js icon.html open-boon.js screen-control.js screen-input.js package.json package-lock.json; do
   cp "$here/$f" "$app/.$f.new"
   mv -f "$app/.$f.new" "$app/$f"
 done
