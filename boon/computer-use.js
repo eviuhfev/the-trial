@@ -351,17 +351,18 @@
       label: "Used the screen",
       spec: {
         description: "See and use the user's Mac screen in any app, like a person. command: look (describe it; text = optional question), " +
-          "open (target = app name, brings it to the front), click / double_click / right_click (target), type (text; target = box to click first), " +
+          "open (target = app name, brings it to the front), click / double_click / right_click (target; or targets = a list to click in order, in one step), type (text; target = box to click first), " +
           "press (keys, e.g. 'return', 'tab', 'cmd+t'), scroll (direction; optional target). Look first, and again to check.",
         parameters: { type: "object", properties: {
           command: { type: "string", enum: COMMANDS },
           target: { type: "string", description: "What to click, in plain words, e.g. 'the 7 button'; or the app to open" },
+          targets: { type: "array", items: { type: "string" }, description: "Several buttons to click one after another, e.g. [\"7\", \"multiply\", \"8\", \"equals\"]" },
           text: { type: "string" },
           keys: { type: "string" },
           direction: { type: "string", enum: ["up", "down", "left", "right"] },
         }, required: ["command"] },
       },
-      show: (a) => [a.command || a.action, a.target, a.keys, a.direction, a.text && String(a.text).slice(0, 50)].filter(Boolean).join(" · "),
+      show: (a) => [a.command || a.action, a.target, Array.isArray(a.targets) && a.targets.join(", "), a.keys, a.direction, a.text && String(a.text).slice(0, 50)].filter(Boolean).join(" · "),
       extraHtml,
       run: async (a, s) => {
         guard();
@@ -394,11 +395,27 @@
           return `Opened ${res.opened}${res.front_app ? ` (${res.front_app} is in front)` : ""}. Look at the screen next.`;
         }
         if (command === "click" || command === "double_click" || command === "right_click") {
-          if (!target) throw new Error("Say what to click in target.");
-          const { where, name, expect } = await findSafe(s, target, "click");
-          const res = await call("click", { ...where, expect, button: command === "right_click" ? "right" : "left", count: command === "double_click" ? 2 : 1 });
-          s.app = res.front_app || "";
-          return `Clicked "${(name || target).slice(0, 80)}"${res.front_app ? ` (${res.front_app} is in front)` : ""}.${CHECK}`;
+          // Several in a row in one step ("7, multiply, 8, equals"): each model step costs seconds on a laptop, the
+          // clicks themselves well under one. Each target gets every check a single click gets.
+          const list = (Array.isArray(a.targets) ? a.targets : Array.isArray(a.target) ? a.target : [target])
+            .map((t) => String(t ?? "").trim()).filter(Boolean);
+          if (!list.length) throw new Error("Say what to click in target.");
+          if (list.length > 12) throw new Error("At most 12 clicks in one step.");
+          const done = [];
+          let res = {};
+          for (const t of list) {
+            try {
+              const { where, name, expect } = await findSafe(s, t, "click");
+              res = await call("click", { ...where, expect, button: command === "right_click" ? "right" : "left", count: command === "double_click" ? 2 : 1 });
+              done.push(String(name || t).slice(0, 60));
+            } catch (e) {
+              if (e.name === "AbortError" || !done.length) throw e;
+              throw new Error(`Clicked ${done.map((d) => `"${d}"`).join(", ")}, then stopped at "${t.slice(0, 60)}": ${e.message}`);
+            }
+            s.app = res.front_app || s.app || "";
+            if (list.length > 1) await sleep(120);   // lets the app catch up before the next one
+          }
+          return `Clicked ${done.map((d) => `"${d}"`).join(", ")}${list.length > 1 ? " in that order" : ""}${res.front_app ? ` (${res.front_app} is in front)` : ""}.${CHECK}`;
         }
         if (command === "type") {
           const text = String(a.text ?? "");
@@ -440,7 +457,7 @@
     api.addPrompt(" To work in apps on the user's Mac, use screen. BOON is a Chrome tab, so first bring the app forward with screen open (for a website, press cmd+t first). " +
       "When the user names a Mac app (Calculator, Notes, Safari...) or asks you to click, type, scroll or look at something on their screen, do it in that app with screen, " +
       "step by step, even if another tool (calculator, save_note, mac_note) could get the answer: they asked to watch it done on screen. " +
-      "Click buttons one at a time in the order a person would (for 7 times 8: 7, multiply, 8, equals); type is only for text boxes. " +
+      "To press several buttons in a row, click them in one step with targets, in the order a person would (for 7 times 8: targets [\"7\", \"multiply\", \"8\", \"equals\"]); type is only for text boxes. " +
       "It refuses paying, sending, deleting, signing in and passwords: then tell the user to do that step.");
 
     const style = document.createElement("style");
