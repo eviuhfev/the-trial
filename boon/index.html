@@ -660,6 +660,8 @@ dialog input:focus { border-color: #4a4f8a; }
     <input id="schoolInput" type="text" inputmode="url" autocomplete="off" placeholder="https://classroom.google.com/c/..." />
     <label for="hagwonInput">Hagwon link (opens for Hagwon focus)</label>
     <input id="hagwonInput" type="text" inputmode="url" autocomplete="off" placeholder="YouTube link" />
+    <label for="pcInput">Your PC running Ollama, for faster AI (its Tailscale address). BOON uses the PC's models while it's on, and this computer's when it's off.</label>
+    <input id="pcInput" type="text" inputmode="url" autocomplete="off" placeholder="100.x.x.x" />
     <div class="dialog-actions">
       <button class="btn" value="cancel" formnovalidate>Cancel</button>
       <button class="btn primary" value="save" id="saveSettings">Save</button>
@@ -678,6 +680,66 @@ dialog input:focus { border-color: #4a4f8a; }
   const OLLAMA = "http://localhost:11434";
   const LOCAL = "ollama:";
   const isLocal = (id) => id.startsWith(LOCAL);
+  // The user's own PC running Ollama (Settings), reached over their private Tailscale link, so a faster graphics card
+  // can do the thinking while this computer does the clicking. Its models count as local: they never go online. A
+  // model the PC has runs there while the PC answers; with the PC off or asleep, BOON is back on this computer
+  // within a second and a half.
+  let macNames = new Set(), pc = { base: "", names: new Set(), seen: 0, down: 0 };
+  function pcBaseFrom(v) {
+    v = String(v || "").trim().replace(/\/+$/, "");
+    if (!v) return "";
+    const m = /^(?:(https?):\/\/)?([\w.-]+|\[[0-9a-f:]+\])(?::(\d{1,5}))?$/i.exec(v);
+    return m ? `${m[1] || "http"}://${m[2]}:${m[3] || 11434}` : "";
+  }
+  async function pcReady() {
+    if (!pc.base || !pc.names.size) return false;
+    if (Date.now() - pc.seen < 20000) return true;
+    if (Date.now() - pc.down < 15000) return false;   // just found away: don't wait on it again every step
+    try {
+      const r = await fetch(pc.base + "/api/version", { signal: AbortSignal.timeout(1500) });
+      if (r.ok) { pc.seen = Date.now(); return true; }
+    } catch { /* off, asleep or out of reach */ }
+    pc.seen = 0; pc.down = Date.now();
+    return false;
+  }
+  // Where a local model runs right now, and under which name: the PC when it has it and answers, else this computer.
+  // A model only the PC has falls back to `fallback` on this computer while the PC is away.
+  async function ollamaWhere(id, fallback) {
+    const name = id.startsWith(LOCAL) ? id.slice(LOCAL.length) : id;
+    fallback = fallback && fallback.startsWith(LOCAL) ? fallback.slice(LOCAL.length) : fallback;
+    if (pc.names.has(name) && (await pcReady())) return { base: pc.base, name, pc: true };
+    if (macNames.has(name) || !pc.names.has(name)) return { base: OLLAMA, name };
+    if (fallback && macNames.has(fallback)) return { base: OLLAMA, name: fallback };
+    throw new Error(`Your PC isn't answering (it may be off or asleep), and this computer doesn't have ${name}. Turn the PC on, or pick a model from "On this computer".`);
+  }
+  // A call to the PC, watched: every 8 s BOON checks that the PC still answers, and if it has gone to sleep the call
+  // ends right away (err.pcLost) instead of hanging, so the caller can carry on with this computer.
+  async function pcFetch(url, opts = {}) {
+    const ctl = new AbortController(), outer = opts.signal;
+    const onAbort = () => ctl.abort();
+    if (outer?.aborted) ctl.abort(); else outer?.addEventListener("abort", onAbort);
+    let lost = false;
+    const beat = setInterval(async () => {
+      try {
+        const r = await fetch(pc.base + "/api/version", { signal: AbortSignal.timeout(2500) });
+        if (r.ok) { pc.seen = Date.now(); return; }
+      } catch { /* no answer */ }
+      if (outer?.aborted) return;
+      lost = true; pc.seen = 0; pc.down = Date.now(); ctl.abort();
+    }, 8000);
+    try {
+      const res = await fetch(url, { ...opts, signal: ctl.signal });
+      pc.seen = Date.now();
+      return res;
+    } catch (e) {
+      if (lost || (e.name !== "AbortError" && !outer?.aborted)) { pc.seen = 0; pc.down = Date.now(); const err = new Error("Your PC stopped answering (it may have gone to sleep)."); err.pcLost = true; throw err; }
+      throw e;
+    } finally {
+      clearInterval(beat);
+      outer?.removeEventListener("abort", onAbort);
+    }
+  }
+  const ollamaFetch = (where, url, opts) => (where?.pc ? pcFetch(url, opts) : fetch(url, opts));
 
   // Hand-picked free, open-weights models, strongest first. The live list from
   // OpenRouter decides which of these are still offered; if it can't be loaded
@@ -726,7 +788,7 @@ dialog input:focus { border-color: #4a4f8a; }
     focusBar: $("focusBar"), focusText: $("focusText"), focusClock: $("focusClock"), focusBack: $("focusBack"), focusEnd: $("focusEnd"),
     focusNag: $("focusNag"), focusNagMsg: $("focusNagMsg"), focusNagClock: $("focusNagClock"), focusNagText: $("focusNagText"), focusNagBack: $("focusNagBack"), focusNagStay: $("focusNagStay"),
     quizLock: $("quizLock"), quizLockBack: $("quizLockBack"),
-    schoolInput: $("schoolInput"), hagwonInput: $("hagwonInput"), lockNote: $("lockNote"),
+    schoolInput: $("schoolInput"), hagwonInput: $("hagwonInput"), pcInput: $("pcInput"), lockNote: $("lockNote"),
     notes: $("notes"), openNotes: $("openNotes"), todoCount: $("todoCount"), todoList: $("todoList"), noteList: $("noteList"),
     actionLog: $("actionLog"), openLog: $("openLog"), logList: $("logList"), clearLog: $("clearLog"),
     openIcon: $("openIcon"),
@@ -810,22 +872,54 @@ dialog input:focus { border-color: #4a4f8a; }
     renderHint();
   }
 
+  async function loadPcModels() {
+    const base = pcBaseFrom(store.get("pc", ""));
+    let names = new Set();
+    if (base) {
+      try {
+        const res = await fetch(base + "/api/tags", { signal: AbortSignal.timeout(2500) });
+        if (res.ok) {
+          const { models: list = [] } = await res.json();
+          names = new Set(list.map((m) => m.name).filter((n) => !/(^|[:-])cloud\b/i.test(n)));   // its own models only
+          pc.seen = Date.now();
+        }
+      } catch { /* the PC is off, asleep or out of reach */ }
+    }
+    pc.base = base;
+    pc.names = names;
+    if (!names.size) pc.seen = 0;
+  }
   async function loadLocalModels() {
+    let list = null;
     try {
       const res = await fetch(OLLAMA + "/api/tags");
-      if (!res.ok) return;
-      const { models: list = [] } = await res.json();
-      localModels = list
-        .filter((m) => !/embed/i.test(m.name))
-        .map((m) => ({
-          id: LOCAL + m.name,
-          label: m.name.replace(/:latest$/, ""),
-          local: true,
-          vision: /gemma[34]|llava|vision|vl\b|minicpm-v|llama4|mistral-small3/i.test(m.name),
-        }));
-      renderModels();
+      if (res.ok) list = (await res.json()).models || [];
     } catch { /* Ollama not installed or not running */ }
+    await loadPcModels();
+    if (!list && !pc.names.size) {
+      if (localModels.some((m) => m.pc)) { localModels = localModels.filter((m) => !m.pc); renderModels(); }   // the PC went off
+      return;
+    }
+    macNames = new Set((list || []).map((m) => m.name));
+    const names = [...macNames, ...[...pc.names].filter((n) => !macNames.has(n))];
+    localModels = names
+      .filter((n) => !/embed/i.test(n))
+      .map((n) => ({
+        id: LOCAL + n,
+        label: n.replace(/:latest$/, "") + (macNames.has(n) ? "" : " · your PC"),
+        local: true,
+        pc: pc.names.has(n),
+        vision: /gemma[34]|llava|vision|vl\b|minicpm-v|llama4|mistral-small3/i.test(n),
+      }));
+    renderModels();
   }
+  // The PC coming on or going off shows in the model picker within half a minute.
+  setInterval(async () => {
+    if (!store.get("pc", "") || controller) return;
+    const before = [...pc.names].join();
+    await loadPcModels();
+    if ([...pc.names].join() !== before) loadLocalModels();
+  }, 30000);
 
   async function loadLiveModels() {
     try {
@@ -1313,11 +1407,12 @@ dialog input:focus { border-color: #4a4f8a; }
     }
   }
 
-  async function stream(model, messages, key, bot, body) {
+  async function stream(model, messages, key, bot, body, retried) {
     const local = isLocal(model);
+    const where = local ? await ollamaWhere(model, chatDefault()?.id) : null;
     let res;
     try {
-      res = await fetch(local ? OLLAMA + "/v1/chat/completions" : API + "/chat/completions", {
+      res = await (local ? (u, o) => ollamaFetch(where, u, o) : (u, o) => fetch(u, o))(local ? where.base + "/v1/chat/completions" : API + "/chat/completions", {
         method: "POST",
         signal: controller.signal,
         headers: local ? { "Content-Type": "application/json" } : {
@@ -1329,9 +1424,11 @@ dialog input:focus { border-color: #4a4f8a; }
         // Thinking off for models on this computer (same switch callVisionModel uses): qwen3 otherwise spends a long
         // stretch thinking before every plain-chat answer (jaeyoung, 2026-10-13: "really slow because of the
         // thoughts"); with it off, qwen3:8b answered "hello" in 2.6 s, tested live.
-        body: JSON.stringify({ model: local ? model.slice(LOCAL.length) : model, messages, stream: true, ...(local && { reasoning_effort: "none" }) }),
+        body: JSON.stringify({ model: local ? where.name : model, messages, stream: true, ...(local && { reasoning_effort: "none" }) }),
       });
     } catch (err) {
+      if (err.pcLost && !retried) return stream(model, messages, key, bot, body, true);   // the PC went to sleep: this computer answers
+      if (err.pcLost) throw err;
       if (local && err.name !== "AbortError") throw new Error("Couldn't reach Ollama on this computer. Make sure the Ollama app is running, then try again.");
       throw err;
     }
@@ -3663,6 +3760,10 @@ dialog input:focus { border-color: #4a4f8a; }
     TOOLS, macAction, hasLock, ollama: OLLAMA,
     addPrompt: (t) => { macAgentPrompt += t; },
     localModelNames: () => localModels.map((m) => m.id.slice(LOCAL.length)),
+    // Where a model can run right now (the PC or this computer), or null when only the PC has it and it's away.
+    ollamaHas: async (name) => (pc.names.has(name) && (await pcReady()) ? { base: pc.base, name, pc: true } : macNames.has(name) ? { base: OLLAMA, name } : null),
+    ollamaFetch,
+    ctx: () => LOCAL_CTX,
     signal: () => controller?.signal,
     stopTask: () => controller?.abort(),
     taskId: () => agentMsg?.id || "",
@@ -3680,10 +3781,14 @@ dialog input:focus { border-color: #4a4f8a; }
 
   function agentModel() {
     const key = store.get("key", "");
-    const canTool = (m) => m.local && TOOL_CAPABLE.test(m.label) && !/vl\b|vision/i.test(m.label);
+    // Qwen3-VL both calls tools and sees (one model, no swapping); other vision models can't call tools well.
+    const canTool = (m) => m.local && TOOL_CAPABLE.test(m.label) && (!/vl\b|vision/i.test(m.label) || /qwen3-vl/i.test(m.label));
     const sel = models.find((m) => m.id === els.modelSelect.value);
-    if (sel && canTool(sel)) return sel;
-    const local = localModels.find((m) => m.label === AGENT_DEFAULT) || localModels.find(canTool);
+    // The PC's Qwen3-VL first while the PC is on (unless another of the PC's models is picked): a desktop graphics
+    // card thinks several times faster than a laptop, which is what the PC link is for.
+    const pcVl = localModels.find((m) => m.pc && /qwen3-vl/i.test(m.label));
+    if (sel && canTool(sel) && (sel.pc || !pcVl)) return sel;
+    const local = pcVl || localModels.find((m) => m.label === AGENT_DEFAULT) || localModels.find(canTool);
     if (local) return local;
     if (key) return sel && !sel.local ? sel : cloudModels[0];
     return null;
@@ -3807,15 +3912,15 @@ dialog input:focus { border-color: #4a4f8a; }
     const warm = agentWarm = { model: model.id, at: Date.now() };
     const ctl = warmCtl = new AbortController();
     const slow = setTimeout(() => { warming = true; if (agentMode) renderHint(); }, 1500);
-    fetch(OLLAMA + "/api/chat", {
+    ollamaWhere(model.id, AGENT_DEFAULT).then((where) => ollamaFetch(where, where.base + "/api/chat", {
       method: "POST",
       signal: ctl.signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        model: model.id.slice(LOCAL.length), messages: [{ role: "system", content: agentPrompt() }, { role: "user", content: "hi" }],
+        model: where.name, messages: [{ role: "system", content: agentPrompt() }, { role: "user", content: "hi" }],
         tools: TOOL_SPECS, stream: false, think: false, options: { num_ctx: LOCAL_CTX, num_predict: 1 },
       }),
-    }).then(
+    })).then(
       (r) => { if (!r.ok) warm.at = Date.now() - WARM_MS + 30000; },                               // try again in 30 s
       (e) => { warm.at = e.name === "AbortError" ? 0 : Date.now() - WARM_MS + 30000; },
     ).finally(() => {
@@ -3846,11 +3951,12 @@ dialog input:focus { border-color: #4a4f8a; }
     });
   };
 
-  async function callModel(model, messages, key) {
+  async function callModel(model, messages, key, retried) {
     const local = isLocal(model);
+    const where = local ? await ollamaWhere(model, AGENT_DEFAULT) : null;
     let res;
     try {
-      res = await fetch(local ? OLLAMA + "/api/chat" : API + "/chat/completions", {
+      res = await (local ? (u, o) => ollamaFetch(where, u, o) : (u, o) => fetch(u, o))(local ? where.base + "/api/chat" : API + "/chat/completions", {
         method: "POST",
         signal: controller.signal,
         headers: local ? { "Content-Type": "application/json" } : {
@@ -3863,10 +3969,12 @@ dialog input:focus { border-color: #4a4f8a; }
         // Ollama's native /api/chat, not the OpenAI-compatible /v1/chat/completions, so options.num_ctx actually
         // takes effect (the /v1 endpoint silently ignores it, confirmed 2026-10-03) — see the LOCAL_CTX comment below.
         body: JSON.stringify(local
-          ? { model: model.slice(LOCAL.length), messages: toNativeMessages(messages), tools: TOOL_SPECS, stream: false, think: false, options: { num_ctx: LOCAL_CTX, num_predict: REPLY_TOKENS } }
+          ? { model: where.name, messages: toNativeMessages(messages), tools: TOOL_SPECS, stream: false, think: false, options: { num_ctx: LOCAL_CTX, num_predict: REPLY_TOKENS } }
           : { model, messages, tools: TOOL_SPECS, stream: false }),
       });
     } catch (err) {
+      if (err.pcLost && !retried) return callModel(model, messages, key, true);   // the PC went to sleep: this computer carries on
+      if (err.pcLost) throw err;
       if (local && err.name !== "AbortError") throw new Error("Couldn't reach Ollama on this computer. Make sure the Ollama app is running, then try again.");
       throw err;
     }
@@ -3894,12 +4002,13 @@ dialog input:focus { border-color: #4a4f8a; }
   // this call has nothing to do with the chat it's running inside — it never touches chat.messages). Always
   // local: a live screenshot can show anything on the user's screen, so it's never sent to a cloud model.
   async function callVisionModel(imageDataUrl, prompt) {
-    const localVision = models.filter((m) => m.vision && m.local);
+    const localVision = models.filter((m) => m.vision && m.local && macNames.has(m.id.slice(LOCAL.length)));   // this computer's
     // Prefer a qwen-vl model over gemma's vision variant specifically for this call: live testing
     // (2026-10-03) found gemma3:4b's reported click points way off (hundreds of pixels), while qwen2.5vl
     // located the same targets accurately. Still falls back to whatever local vision model exists, so this
     // doesn't hard-fail on a setup without qwen-vl installed.
-    const v = localVision.find((m) => /qwen.*vl\b/i.test(m.label)) || localVision[0];
+    // Qwen2.5-VL first: it answers in the picture's pixels, which this call expects (Qwen3-VL answers on a 0-1000 scale).
+    const v = localVision.find((m) => /qwen.*vl\b/i.test(m.label) && !/qwen3-vl/i.test(m.label)) || localVision.find((m) => !/qwen3-vl/i.test(m.label)) || localVision[0];
     if (!v) throw new Error(`BOON needs a local vision model to see the page. Run "ollama pull qwen2.5vl", then try again.`);
     let res;
     try {
@@ -4273,6 +4382,7 @@ dialog input:focus { border-color: #4a4f8a; }
     els.hordeOnInput.checked = store.get("hordeOn", false);
     els.schoolInput.value = store.get("schoolLink", "");
     els.hagwonInput.value = store.get("hagwonLink", "") || HAGWON_DEFAULT;
+    els.pcInput.value = store.get("pc", "");
     els.settings.showModal();
     (els.keyInput.value ? els.nameInput : els.keyInput).focus();
   }
@@ -4286,6 +4396,7 @@ dialog input:focus { border-color: #4a4f8a; }
     store.set("hordeOn", els.hordeOnInput.checked);
     store.set("schoolLink", els.schoolInput.value.trim());
     store.set("hagwonLink", els.hagwonInput.value.trim() === HAGWON_DEFAULT ? "" : els.hagwonInput.value.trim());
+    if (els.pcInput.value.trim() !== store.get("pc", "")) { store.set("pc", els.pcInput.value.trim()); loadLocalModels(); }
     renderGreeting();
     renderHint();
   });

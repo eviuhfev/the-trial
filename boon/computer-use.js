@@ -133,32 +133,55 @@
       throw new Error(j.error || "Couldn't do that on the screen.");
     }
 
-    // ----- the vision model on this Mac -----
+    // ----- the vision model on this Mac, or on the user's own PC -----
     // Its own call rather than index.html's callVisionModel: it must never pick a ":cloud" model (Ollama lists those
     // with the local ones, but they run online), and it answers at temperature 0 so the same picture gets the same answer.
-    function visionModel() {
+    // Qwen3-VL first when it's the agent's own model (the same model sees, so nothing swaps in and out) or on the PC
+    // (a desktop graphics card); then Qwen2.5-VL on this Mac. Qwen3-VL answers places on a 0-1000 scale (`scale`).
+    async function visionModel() {
       const names = api.localModelNames().filter((n) => !/(^|[:-])cloud\b/i.test(n));
-      return names.find((n) => /^qwen2\.5vl:7b$/i.test(n)) || names.find((n) => /^qwen2\.5vl\b/i.test(n)) || names.find((n) => /qwen.*vl\b/i.test(n));
+      const agent = (api.agentModelId() || "").replace(/^ollama:/, "");
+      const has = api.ollamaHas || (async (n) => (names.includes(n) ? { base: api.ollama, name: n } : null));
+      const order = [...new Set([
+        ...(/qwen3-vl/i.test(agent) ? [agent] : []),
+        ...names.filter((n) => /qwen3-vl/i.test(n)),
+        ...names.filter((n) => /^qwen2\.5vl:7b$/i.test(n)), ...names.filter((n) => /^qwen2\.5vl\b/i.test(n)), ...names.filter((n) => /qwen.*vl\b/i.test(n)),
+      ])];
+      let fallback = null;
+      for (const n of order) {
+        const where = await has(n);
+        if (!where) continue;
+        const pick = { ...where, scale: /qwen3-vl/i.test(n) ? 1000 : 0 };
+        // A Qwen3-VL on this Mac alone only goes first when it's the agent's model; otherwise Qwen2.5-VL, as before.
+        if (pick.scale && !where.pc && n !== agent) { fallback = fallback || pick; continue; }
+        return pick;
+      }
+      return fallback;
     }
-    async function see(image, prompt) {
-      const model = visionModel();
-      if (!model) throw new Error('BOON needs the vision model on this Mac to see the screen. Tell the user to run "ollama pull qwen2.5vl:7b" in Terminal, then ask again.');
+    async function see(image, prompt, retried) {
+      const v = await visionModel();
+      if (!v) throw new Error('BOON needs the vision model on this Mac to see the screen. Tell the user to run "ollama pull qwen2.5vl:7b" in Terminal, then ask again.');
+      const send = api.ollamaFetch || ((where, url, opts) => fetch(url, opts));
       let res;
       try {
-        res = await fetch(api.ollama + "/api/chat", {
+        res = await send(v, v.base + "/api/chat", {
           method: "POST", signal: api.signal(), headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: prompt, images: [image.slice(image.indexOf(",") + 1)] }],
-            options: { temperature: 0, num_ctx: 4096, num_predict: 300 } }),
+          body: JSON.stringify({ model: v.name, stream: false, think: v.scale ? false : undefined, messages: [{ role: "user", content: prompt, images: [image.slice(image.indexOf(",") + 1)] }],
+            // Qwen3-VL keeps the agent's context size, or Ollama would load the same model a second time.
+            options: { temperature: 0, num_ctx: v.scale ? api.ctx?.() || 8704 : 4096, num_predict: 300 } }),
         });
       } catch (e) {
-        if (e.name === "AbortError") throw e;
+        if (e.pcLost && !retried) return see(image, prompt, true);   // the PC went to sleep: look with this Mac instead
+        if (e.name === "AbortError" || e.pcLost) throw e;
         throw new Error("Couldn't reach Ollama on this Mac. Make sure the Ollama app is running.");
       }
       const j = await res.json().catch(() => ({}));
-      if (!res.ok || j.error) throw new Error(`${model} couldn't look at the screen (${j.error || res.status}).`);
+      if (!res.ok || j.error) throw new Error(`${v.name} couldn't look at the screen (${j.error || res.status}).`);
       checkStop();
+      lastScale = v.scale;
       return String(j.message?.content || "").trim();
     }
+    let lastScale = 0;   // the scale of the model that answered last
     const jsonField = (reply, name) => {
       const m = new RegExp(`"${name}"\\s*:\\s*("((?:[^"\\\\]|\\\\.)*)"|true|false|null|\\[[^\\]]*\\])`).exec(reply);
       if (!m) return undefined;
@@ -168,17 +191,22 @@
       return (m[1].match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
     };
 
-    // Where `target` is: Qwen2.5-VL's own grounding answer, a bbox_2d in the picture's pixels (the picture is sent at
-    // a size the model doesn't resize, so those are the picture's own pixels).
+    // Where `target` is: the model's own grounding answer, a bbox_2d. Qwen2.5-VL gives it in the picture's pixels (the
+    // picture is sent at a size the model doesn't resize); Qwen3-VL gives it on a 0-1000 scale, whatever the size.
     async function locate(shot, target) {
+      const scale = (await visionModel())?.scale;
       const reply = await see(shot.image, `This is a screenshot of a Mac screen, ${shot.image_w}x${shot.image_h} pixels. Locate this on it: "${target}". ` +
-        `Reply with JSON only, like {"bbox_2d": [x1, y1, x2, y2], "label": "the words or name shown on it"}, in this image's pixels. ` +
+        `Reply with JSON only, like {"bbox_2d": [x1, y1, x2, y2], "label": "the words or name shown on it"}${scale ? "" : ", in this image's pixels"}. ` +
         `If it isn't on the screen, reply {"bbox_2d": null}.`);
       let nums = jsonField(reply, "bbox_2d");
       // Now and then the answer is bare numbers rather than the JSON asked for.
       if (nums === undefined && !/null|not (found|visible|on)/i.test(reply)) nums = (reply.match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
       const notFound = () => new Error(`Couldn't find "${target}" on the screen${shot.front_app ? ` (${shot.front_app} is in front)` : ""}. Look at the screen to see what's there.`);
       if (!Array.isArray(nums) || nums.length < 4) throw notFound();
+      // 0-1000 answers to the picture's pixels (a number past 1000 means it answered in pixels after all).
+      if (lastScale && nums.slice(0, 4).every((v) => v <= lastScale)) {
+        nums = [nums[0] * shot.image_w / lastScale, nums[1] * shot.image_h / lastScale, nums[2] * shot.image_w / lastScale, nums[3] * shot.image_h / lastScale];
+      }
       const clamp = (v, max) => Math.min(max, Math.max(0, v));
       const box = [clamp(Math.min(nums[0], nums[2]), shot.image_w), clamp(Math.min(nums[1], nums[3]), shot.image_h),
         clamp(Math.max(nums[0], nums[2]), shot.image_w), clamp(Math.max(nums[1], nums[3]), shot.image_h)];
@@ -338,7 +366,7 @@
     function whyNot() {
       if (api.isBackground?.()) return "BOON only uses the screen for a task the user typed in the chat, not for a routine or background task.";
       const model = api.agentModelId() || "";
-      if (/(^|[:-])cloud\b/i.test(model) || !api.agentIsLocal()) return "The screen tool only runs with an AI model on this Mac, so the screen never leaves it.";
+      if (/(^|[:-])cloud\b/i.test(model) || !api.agentIsLocal()) return "The screen tool only runs with an AI model on this Mac or the user's own PC, so the screen never goes online.";
       return "";
     }
     function guard() {
